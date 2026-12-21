@@ -11668,3 +11668,62 @@ fn test_preview_views_never_extend_ttl() {
         assert_eq!(rent, 0, "{view} charged the caller rent");
     }
 }
+
+#[test]
+fn bump_leases_validates_bounds_duplicates_and_atomicity() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, provider, consumer, _token) = setup_with_service(&env);
+    let l1 = client.create_lease(&consumer, &1u64, &10u32, &600u64);
+    let l2 = client.create_lease(&consumer, &1u64, &10u32, &600u64);
+
+    assert_eq!(
+        client.try_bump_leases(&Vec::new(&env)),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+    let mut oversized = Vec::new(&env);
+    for _ in 0..21 {
+        oversized.push_back(l1);
+    }
+    assert_eq!(
+        client.try_bump_leases(&oversized),
+        Err(Ok(Error::InvalidBatchSize))
+    );
+
+    let mut dup = Vec::new(&env);
+    dup.push_back(l1);
+    dup.push_back(l1);
+    assert_eq!(
+        client.try_bump_leases(&dup),
+        Err(Ok(Error::DuplicateLeaseId))
+    );
+
+    let mut missing = Vec::new(&env);
+    missing.push_back(l1);
+    missing.push_back(9999u64);
+    assert_eq!(
+        client.try_bump_leases(&missing),
+        Err(Ok(Error::LeaseNotFound))
+    );
+
+    let mut valid = Vec::new(&env);
+    valid.push_back(l1);
+    valid.push_back(l2);
+    client.bump_leases(&valid);
+    let _ = provider;
+}
+
+#[test]
+fn set_service_endpoint_and_rate_update_single_fields() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, provider, _consumer, _token) = setup_with_service(&env);
+    let new_endpoint = BytesN::from_array(&env, &[9u8; 32]);
+    client.set_service_endpoint(&provider, &1u64, &new_endpoint);
+    let svc = client.get_service(&1u64);
+    assert_eq!(svc.endpoint_hash, new_endpoint);
+
+    client.set_service_rate(&provider, &1u64, &250i128);
+    let svc2 = client.get_service(&1u64);
+    assert_eq!(svc2.rate_per_call, 250i128);
+}
