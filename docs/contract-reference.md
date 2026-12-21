@@ -1110,7 +1110,7 @@ The deposit is bounded twice, and the two rejections mean different things.
 bound is checked after the multiplication and before the lease id is allocated
 or the token is called, so a rejected lease moves nothing and consumes no id.
 
-### `create_lease_with_reference`
+### `create_lease_with_reference` — contract interface
 
 ```rust
 pub fn create_lease_with_reference(
@@ -1255,7 +1255,7 @@ employer, a treasury, or a build system paying for a team member).
   against the lease, and the **consumer** owns the refund path, including for a
   lease they never paid the fee for.
 
-### `create_lease_for_with_reference`
+### `create_lease_for_with_reference` — contract interface
 
 ```rust
 pub fn create_lease_for_with_reference(
@@ -1490,7 +1490,7 @@ the service's registered `AttestorSet`.
   `DuplicateAttestorSignature`, `UnknownAttestor`, `InvalidAttestorOrder`,
   `InvalidAttestorConfig`, plus the `settle_lease` settlement errors.
 
-### `finalize_settlements`
+### `finalize_settlements` — batch interface
 
 ```rust
 pub fn finalize_settlements(env: Env, lease_ids: Vec<u64>) -> Result<(), Error>

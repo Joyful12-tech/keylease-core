@@ -573,7 +573,7 @@ Every id you can filter on is in the table above; event names, topics and payloa
 fields are part of the ABI and are listed in the
 [contract reference](contract-reference.md#events).
 
-### Event schema evolution and deprecation policy
+### Event schema evolution and deprecation policy {#event-schema-version}
 
 Every payload includes a `schema_version` key (`u32`), and the contract also
 publishes it as on-chain metadata under `eventSchemaVersion`. The number
