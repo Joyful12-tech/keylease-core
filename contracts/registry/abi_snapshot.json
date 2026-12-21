@@ -64,7 +64,7 @@
   },
   {
     "function_v0": {
-      "doc": "Configure the SEP-41 token used to escrow deposits. Admin only.\\n\\nKept as a separate, admin-gated entry point so that deployments can point\\nthe registry at the native Stellar asset contract (SAC) or a custom SEP-41\\ntoken without redeploying the registry logic.\\n\\nRepeating the call with the token that is already configured is a **no-op**:\\nnothing is written, the instance TTL is not extended and no\\n`escrow_token_set` event is published, so an idempotent retry can never be\\nmistaken for a token migration. The no-op is decided *after*\\n`require_auth()` and the stored-admin check, so it cannot be used to probe\\nor bypass either of them.",
+      "doc": "Configure the SEP-41 token used to escrow deposits. Admin only.\\n\\nKept as a separate, admin-gated entry point so that deployments can point\\nthe registry at the native Stellar asset contract (SAC) or a custom SEP-41\\ntoken without redeploying the registry logic.\\n\\nThe registry's own address is rejected with `InvalidToken` before any\\nstorage write, so a lease transfer against the registry cannot call back\\ninto its exported functions.\\n\\nA new token address is probed with the read-only SEP-41 call\\n`balance(registry)` before it is stored. An address that does not answer\\nthat call is rejected with `InvalidTokenInterface`, writes nothing and\\npublishes no event. The probe moves no tokens. It is only an interface\\nsmoke test: a contract that implements `balance` can still fail or behave\\nbadly on `transfer`, and every deposit, payout and refund still checks\\nexact balance deltas at transfer time.\\n\\nRepeating the call with the token that is already configured is a **no-op**:\\nnothing is written, the instance TTL is not extended",
       "name": "set_token",
       "inputs": [
         {
@@ -125,7 +125,7 @@
   },
   {
     "function_v0": {
-      "doc": "Queue a Wasm upgrade behind the mandatory [`UPGRADE_DELAY_SECS`] delay.\\n\\nAdmin only. `new_wasm_hash` is the hash produced by\\n`stellar contract upload`. A new proposal replaces a pending one and\\nrestarts the delay, so the exit window can never be shortened. The hash\\nand the execution ledger timestamp are stored and reported by\\n[`UpgradeProposed`]; clients can read them with\\n[`KeyLeaseRegistry::get_pending_upgrade`].\\n\\nThe upgrade entry points are deliberately **not** gated on the schema\\ncheck: if an upgrade installs the wrong Wasm (for example an older\\nschema, which stops the registry with `SchemaVersionUnsupported`), the\\nadmin must still be able to propose and execute the right one. After an\\nupgrade that raises the schema, every state-changing entry point returns\\n`SchemaMigrationRequired` until [`KeyLeaseRegistry::migrate`] runs.",
+      "doc": "Queue a Wasm upgrade behind the mandatory [`UPGRADE_DELAY_SECS`] delay.\\n\\nAdmin only. `new_wasm_hash` is the hash produced by\\n`stellar contract upload`. A new proposal replaces a pending one and\\nrestarts the delay, so the exit window can never be shortened. The hash\\nand the execution ledger timestamp are stored and reported by\\n[`UpgradeProposed`]; clients can read them with\\n[`KeyLeaseRegistry::get_pending_upgrade`]. An all-zero hash is rejected\\nwith [`Error::InvalidWasmHash`] before anything is stored or published,\\nso a placeholder cannot occupy the pending slot for 24 hours.\\n\\nThe upgrade entry points are deliberately **not** gated on the schema\\ncheck: if an upgrade installs the wrong Wasm (for example an older\\nschema, which stops the registry with `SchemaVersionUnsupported`), the\\nadmin must still be able to propose and execute the right one. After an\\nupgrade that raises the schema, every state-changing entry point returns\\n`SchemaMigrationRequired` until [`KeyLeaseRegistry::migrate`] runs.",
       "name": "propose_upgrade",
       "inputs": [
         {
@@ -751,7 +751,7 @@
   },
   {
     "function_v0": {
-      "doc": "Transfer a lease to a new consumer, moving the access right and the\\nrefund path together. Requires the current consumer's auth.\\n\\nThe transfer is a direct assignment: the new consumer does not have to\\naccept it. Because the provider and every settlement path read\\n`lease.consumer`, a later settlement refunds `new_consumer` and the old\\nconsumer loses both the access right and any claim on the deposit.\\n\\nOnly an unsettled, unrevoked lease can change hands. A settled lease has\\nno rights left to transfer, and a settled lease is exactly what a\\nproposed settlement produces, so a lease inside a challenge window cannot\\nbe moved out from under its dispute.",
+      "doc": "Transfer a lease directly to a new consumer in one step, moving the\\naccess right and the refund path together. Requires the current\\nconsumer's auth.\\n\\nThis is the immediate alternative to the two-step\\n[`KeyLeaseRegistry::propose_lease_transfer`] /\\n[`KeyLeaseRegistry::accept_lease_transfer`] flow: the new consumer does\\nnot have to accept it, so a mistyped address permanently receives the\\nlease. Prefer the propose-and-accept flow; use this entry point only when\\nthe recipient is already verified and an immediate move is required.\\nA direct transfer clears any pending transfer proposal for the lease.\\n\\nBecause the provider and every settlement path read `lease.consumer`, a\\nlater settlement refunds `new_consumer` and the old consumer loses both\\nthe access right and any claim on the deposit.\\n\\nOnly an unsettled, unrevoked lease can change hands. A settled lease has\\nno rights left to transfer, and a settled lease is exactly what a\\nproposed settlement produces, so a lease inside a challenge window cannot\\nbe moved out fro",
       "name": "transfer_lease",
       "inputs": [
         {
@@ -768,6 +768,89 @@
           "doc": "",
           "name": "new_consumer",
           "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Propose a two-step lease transfer and return the ledger timestamp at\\nwhich the proposal expires. Requires the current consumer's auth.\\n\\nThis is the safe first half of moving a lease; nothing changes until\\n`new_consumer` calls [`KeyLeaseRegistry::accept_lease_transfer`] before\\n`expires_at` (`now + LEASE_TRANSFER_WINDOW_SECS`). A mistyped address\\ntherefore never receives the access right or the refund path. The lease\\nstays owned and usable by the current consumer until acceptance.\\n\\nA new proposal replaces any previous one for the lease and restarts the\\nwindow. Settlement, early-cancellation approval, a direct\\n[`KeyLeaseRegistry::transfer_lease`], or a cancellation clears the\\npending proposal. Revocation marks the lease settled and leaves the\\nproposal inert: `accept_lease_transfer` rejects it with\\n`LeaseNotTransferable`, and the current consumer can still cancel it.\\n\\n- **Auth:** `consumer`, which must be the lease's current consumer.\\n- **Preconditions:** the lease exists, is unsettled, and `new_consumer`\\ndiffers",
+      "name": "propose_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "new_consumer",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "u64",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Withdraw the pending lease transfer for `lease_id`. Requires the current\\nconsumer's auth.\\n\\nWorks whether or not the proposal has expired, so a stale proposal can\\nalways be cleared explicitly. The lease itself is unchanged.\\n\\n- **Auth:** `consumer`, which must be the lease's current consumer.\\n- **Preconditions:** a transfer proposal is pending for the lease.\\n- **Events:** `lease_transfer_canceled`.\\n- **Errors:** `LeaseNotFound`, `Unauthorized`, `NoPendingLeaseTransfer`,\\n`SchemaMigrationRequired`, `SchemaVersionUnsupported`.",
+      "name": "cancel_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Accept a pending lease transfer and become the lease's consumer.\\n\\nThe second half of the hand-over started by\\n[`KeyLeaseRegistry::propose_lease_transfer`]. Only the proposed recipient\\ncan accept, and only before `expires_at`; the outgoing consumer's\\nsignature alone can never move the lease, and the recipient's alone can\\nnever claim it without a live proposal.\\n\\n- **Auth:** `new_consumer`, which must be the proposed recipient.\\n- **Preconditions:** a proposal is pending, it names `new_consumer` and\\nthe current consumer as proposer, the lease is unsettled, and\\n`now < expires_at`.\\n- **Effects:** stores `new_consumer` as the lease owner, clears the\\nproposal, any pending early-cancellation request, and any usage\\ndelegate, then extends the lease TTL by saving it.\\n- **Events:** `lease_transfer_accepted` (and `usage_delegate_changed` if\\na delegate was cleared).\\n- **Errors:** `LeaseNotFound`, `NoPendingLeaseTransfer`, `Unauthorized`,\\n`LeaseNotTransferable`, `LeaseTransferExpired`, `SchemaMigrationRequired`,\\n`SchemaVersi",
+      "name": "accept_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "new_consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
         }
       ],
       "outputs": [
@@ -1177,6 +1260,30 @@
             "value_type": {
               "udt": {
                 "name": "PendingAdminTransfer"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "The pending lease transfer for `lease_id`, if any. Pure read.\\n\\nAn expired proposal is still returned (compare `expires_at` with the\\nledger time) until the consumer cancels or replaces it; it can no longer\\nbe accepted. Settlement, revocation or a direct transfer clears it.",
+      "name": "get_pending_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "option": {
+            "value_type": {
+              "udt": {
+                "name": "PendingLeaseTransfer"
               }
             }
           }
@@ -2630,6 +2737,123 @@
   },
   {
     "event_v0": {
+      "doc": "Emitted when the current consumer proposes a two-step lease transfer.\\n\\nOwnership does not move yet: the lease stays with `from` until `to` calls\\n`accept_lease_transfer` before `expires_at`. A later proposal for the same\\nlease supersedes this one, and settlement, revocation, cancellation or a\\ndirect transfer clears it.",
+      "lib": "",
+      "name": "LeaseTransferProposed",
+      "prefix_topics": [
+        "lease_transfer_proposed"
+      ],
+      "params": [
+        {
+          "doc": "Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease that would change hands.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Current consumer that authorized the proposal and remains owner until\\nacceptance.",
+          "name": "from",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed recipient that must accept before `expires_at`.",
+          "name": "to",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Ledger timestamp from which the proposal can no longer be accepted.",
+          "name": "expires_at",
+          "type_": "u64",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the current consumer cancels a pending lease transfer.",
+      "lib": "",
+      "name": "LeaseTransferCanceled",
+      "prefix_topics": [
+        "lease_transfer_canceled"
+      ],
+      "params": [
+        {
+          "doc": "Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease whose proposal was withdrawn.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Current consumer that authorized the cancellation.",
+          "name": "from",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed recipient whose offer was withdrawn.",
+          "name": "to",
+          "type_": "address",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the proposed recipient accepts a lease transfer and ownership\\nmoves to them.",
+      "lib": "",
+      "name": "LeaseTransferAccepted",
+      "prefix_topics": [
+        "lease_transfer_accepted"
+      ],
+      "params": [
+        {
+          "doc": "Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease that changed hands.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Previous consumer that proposed the transfer.",
+          "name": "from",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "New consumer and owner of the refund path.",
+          "name": "to",
+          "type_": "address",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
       "doc": "Emitted when a provider proposes a settlement and the consumer challenge\\nwindow opens. No funds move yet.",
       "lib": "",
       "name": "LeaseSettlementProposed",
@@ -3566,6 +3790,31 @@
           "doc": "The single-key attestor public key is all zeroes, which cannot verify\\nany Ed25519 signature and would block every attested settlement.",
           "name": "InvalidAttestorKey",
           "value": 58
+        },
+        {
+          "doc": "`propose_upgrade` was called with an all-zero Wasm hash, which names no\\nuploaded artifact and could only fail after the upgrade delay.",
+          "name": "InvalidWasmHash",
+          "value": 59
+        },
+        {
+          "doc": "The registry contract's own address cannot be configured as the escrow\\ntoken.",
+          "name": "InvalidToken",
+          "value": 60
+        },
+        {
+          "doc": "The address passed to `set_token` did not answer the read-only SEP-41\\n`balance` probe.",
+          "name": "InvalidTokenInterface",
+          "value": 61
+        },
+        {
+          "doc": "No lease transfer proposal is pending for the lease.",
+          "name": "NoPendingLeaseTransfer",
+          "value": 62
+        },
+        {
+          "doc": "The pending lease transfer is past its `expires_at` and can no longer\\nbe accepted. The current consumer must propose again.",
+          "name": "LeaseTransferExpired",
+          "value": 63
         }
       ]
     }

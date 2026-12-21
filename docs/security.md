@@ -99,10 +99,14 @@ take more than it is owed, and it cannot prevent the consumer's refund.
 17. **Every mutation is observable.** Each transition emits a typed Soroban event
     with no secret material in it.
 18. **Only the current consumer can transfer, and never after settlement.**
-    `transfer_lease` rewrites the single `Lease.consumer` field, so access and the
-    refund path always belong to the same address (`Unauthorized`,
-    `LeaseNotTransferable`, `InvalidConsumer`). A pending early-cancellation
-    request is cleared so the previous owner cannot trigger a payout.
+    `propose_lease_transfer` records a recipient and expiry without moving
+    ownership; only that recipient can `accept_lease_transfer` before expiry,
+    and the current consumer can cancel or replace the proposal. Acceptance and
+    the direct `transfer_lease` alternative rewrite the single `Lease.consumer`
+    field, so access and the refund path always belong to the same address
+    (`Unauthorized`, `LeaseNotTransferable`, `InvalidConsumer`). A pending
+    early-cancellation request is cleared so the previous owner cannot trigger a
+    payout.
 19. **The admin role changes hands only with both signatures.** `propose_admin`
     needs the current admin, `accept_admin` needs the proposed address, and a
     proposal expires after `ADMIN_TRANSFER_WINDOW_SECS` (7 days).
@@ -173,10 +177,12 @@ Two strategies were considered:
   settlement or refund is partially recorded.
 
 The registry uses the second strategy. Checks run on every inbound and
-outbound transfer, rather than only when `set_token` is called: configuration
-cannot safely probe a token without moving user funds, and a token's behavior
-could change after configuration. Fee-on-transfer tokens are therefore not
-supported; administrators must choose a token with exact transfer semantics.
+outbound transfer. `set_token` also calls a read-only `balance(registry)` probe
+and rejects an address that does not answer its token interface, but that probe
+moves no tokens and only proves the read path exists: it cannot establish exact
+transfer semantics, and a token's behavior could change after configuration.
+Fee-on-transfer tokens are therefore not supported; administrators must choose
+a token with exact transfer semantics.
 The guarantee depends on the token's `balance` implementation being truthful
 and stable during the check. It cannot defend against arbitrary malicious
 tokens that lie, rebase outside transfers, or otherwise break SEP-41 behavior.
@@ -267,7 +273,7 @@ state already recorded on chain.
 | `init` | admin (once) | second initializer / wrong admin | `AlreadyInitialized` + `admin.require_auth()` | [`test_init_configures_admin_and_token`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
 | `pause` | admin | non-admin pause | `Unauthorized` | [`test_pause_and_unpause_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
 | `unpause` | admin | non-admin unpause | `Unauthorized` | [`test_pause_and_unpause_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
-| `set_token` | admin | non-admin token swap | `Unauthorized` | [`test_set_token_is_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
+| `set_token` | admin | non-admin token swap; self-reference; non-token address | `Unauthorized` / `InvalidToken` / `InvalidTokenInterface` | [`test_set_token_is_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs), [`test_set_token_rejects_registry_self_reference`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs), [`test_set_token_rejects_non_token_contract`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
 | `set_protocol_fee` | admin | non-admin fee change; over-cap fee; missing recipient | `Unauthorized` / `FeeTooHigh` / `FeeRecipientRequired` | gap — no dedicated unauthorized-caller test |
 | `propose_upgrade` | admin | non-admin upgrade | `Unauthorized` | [`test_upgrade_entry_points_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
 | `cancel_upgrade` | admin | non-admin cancel | `Unauthorized` | [`test_upgrade_entry_points_are_admin_only`](https://github.com/KeyLease-Security/keylease-core/blob/main/contracts/registry/src/test.rs) |
@@ -506,9 +512,14 @@ These remaining limitations are stated rather than hidden.
 - **Early cancellation still depends on the provider.** A consumer cannot exit
   early unilaterally; an unanswered request leaves the lease active until expiry
   and the normal revoke path. There is no penalty scheme.
-- **Lease transfers are final.** The recipient does not need to accept a
-  transfer, and the protocol has no reversal path. A mistyped address can make
-  the lease and its refund right unreachable.
+- **Lease transfers are final.** Use the two-step
+  `propose_lease_transfer` / `accept_lease_transfer` flow so a mistyped address
+  never receives the lease: only the named recipient can accept, before the
+  7-day expiry. The direct `transfer_lease` entry point remains as an immediate
+  alternative for verified recipients, but it is a final assignment with no
+  acceptance step and no reversal path, so a mistyped address there can still
+  make the lease and its refund right unreachable. Settlement or revocation
+  during a pending proposal makes it unacceptable.
 - **The contract has not been audited.** Do not escrow mainnet value you would be
   unhappy to lose.
 

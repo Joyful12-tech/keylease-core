@@ -145,4 +145,18 @@ pub enum Error {
     /// The single-key attestor public key is all zeroes, which cannot verify
     /// any Ed25519 signature and would block every attested settlement.
     InvalidAttestorKey = 58,
+    /// `propose_upgrade` was called with an all-zero Wasm hash, which names no
+    /// uploaded artifact and could only fail after the upgrade delay.
+    InvalidWasmHash = 59,
+    /// The registry contract's own address cannot be configured as the escrow
+    /// token.
+    InvalidToken = 60,
+    /// The address passed to `set_token` did not answer the read-only SEP-41
+    /// `balance` probe.
+    InvalidTokenInterface = 61,
+    /// No lease transfer proposal is pending for the lease.
+    NoPendingLeaseTransfer = 62,
+    /// The pending lease transfer is past its `expires_at` and can no longer
+    /// be accepted. The current consumer must propose again.
+    LeaseTransferExpired = 63,
 }

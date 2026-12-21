@@ -390,6 +390,60 @@ pub struct LeaseTransferred {
     pub to: Address,
 }
 
+/// Emitted when the current consumer proposes a two-step lease transfer.
+///
+/// Ownership does not move yet: the lease stays with `from` until `to` calls
+/// `accept_lease_transfer` before `expires_at`. A later proposal for the same
+/// lease supersedes this one, and settlement, revocation, cancellation or a
+/// direct transfer clears it.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseTransferProposed {
+    /// Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Lease that would change hands.
+    #[topic]
+    pub lease_id: u64,
+    /// Current consumer that authorized the proposal and remains owner until
+    /// acceptance.
+    pub from: Address,
+    /// Proposed recipient that must accept before `expires_at`.
+    pub to: Address,
+    /// Ledger timestamp from which the proposal can no longer be accepted.
+    pub expires_at: u64,
+}
+
+/// Emitted when the current consumer cancels a pending lease transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseTransferCanceled {
+    /// Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Lease whose proposal was withdrawn.
+    #[topic]
+    pub lease_id: u64,
+    /// Current consumer that authorized the cancellation.
+    pub from: Address,
+    /// Proposed recipient whose offer was withdrawn.
+    pub to: Address,
+}
+
+/// Emitted when the proposed recipient accepts a lease transfer and ownership
+/// moves to them.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaseTransferAccepted {
+    /// Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Lease that changed hands.
+    #[topic]
+    pub lease_id: u64,
+    /// Previous consumer that proposed the transfer.
+    pub from: Address,
+    /// New consumer and owner of the refund path.
+    pub to: Address,
+}
+
 /// Emitted when a settlement is finalized and funds leave escrow.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

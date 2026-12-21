@@ -113,7 +113,8 @@ pub use crate::events::{
     EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
-    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
+    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
+    LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet,
     ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
     UsageDelegateChanged, EVENT_SCHEMA_VERSION,
@@ -122,9 +123,9 @@ pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
     EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
-    PendingAdminTransfer, PendingUpgrade, ProtocolConstants, ProviderServicePage, Service,
-    ServiceLimits, ServicePage, ServiceStats, Settlement, SettlementFee, SettlementPreview,
-    SettlementState, ThresholdUsageAttestation, UsageAttestation,
+    PendingAdminTransfer, PendingLeaseTransfer, PendingUpgrade, ProtocolConstants,
+    ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
+    SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation, UsageAttestation,
 };
 
 // On-chain contract metadata, readable from the ledger without the source.
@@ -301,6 +302,15 @@ pub fn usage_attestation_message(
 /// proposal can only be cancelled or replaced, never accepted.
 pub const ADMIN_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// How long a proposed lease transfer stays acceptable.
+///
+/// Mirrors the admin hand-over window: long enough for a recipient to accept
+/// across time zones, short enough that a forgotten proposal to an address
+/// whose key may since have leaked cannot be accepted later. After the window
+/// the proposal can only be cancelled or replaced, never accepted. The lease
+/// remains owned and usable by the current consumer until acceptance.
+pub const LEASE_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// The KeyLease registry contract: services, escrowed leases and settlement.
 #[contract]
 pub struct KeyLeaseRegistry;
@@ -377,21 +387,48 @@ impl KeyLeaseRegistry {
     /// the registry at the native Stellar asset contract (SAC) or a custom SEP-41
     /// token without redeploying the registry logic.
     ///
+    /// The registry's own address is rejected with `InvalidToken` before any
+    /// storage write, so a lease transfer against the registry cannot call back
+    /// into its exported functions.
+    ///
+    /// A new token address is probed with the read-only SEP-41 call
+    /// `balance(registry)` before it is stored. An address that does not answer
+    /// that call is rejected with `InvalidTokenInterface`, writes nothing and
+    /// publishes no event. The probe moves no tokens. It is only an interface
+    /// smoke test: a contract that implements `balance` can still fail or behave
+    /// badly on `transfer`, and every deposit, payout and refund still checks
+    /// exact balance deltas at transfer time.
+    ///
     /// Repeating the call with the token that is already configured is a **no-op**:
-    /// nothing is written, the instance TTL is not extended and no
-    /// `escrow_token_set` event is published, so an idempotent retry can never be
-    /// mistaken for a token migration. The no-op is decided *after*
-    /// `require_auth()` and the stored-admin check, so it cannot be used to probe
-    /// or bypass either of them.
+    /// nothing is written, the instance TTL is not extended, the probe is
+    /// skipped and no `escrow_token_set` event is published, so an idempotent
+    /// retry can never be mistaken for a token migration. The no-op is decided
+    /// *after* `require_auth()` and the stored-admin check, so it cannot be used
+    /// to probe or bypass either of them.
     pub fn set_token(env: Env, admin: Address, token: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
         storage::check_schema(&env)?;
 
+        // Reject self-reference before the no-op check, probe or any write.
+        if token == env.current_contract_address() {
+            return Err(Error::InvalidToken);
+        }
+
         // Guard the early return with the authorization above: an unauthorized
         // caller must still get `Unauthorized`, never a silent `Ok(())`.
         if storage::get_token(&env) == Some(token.clone()) {
             return Ok(());
+        }
+
+        // Read-only SEP-41 probe: proves the address exports a working
+        // `balance(Address) -> i128`. It moves no tokens and writes nothing on
+        // failure, because it runs before `storage::set_token`.
+        if token::Client::new(&env, &token)
+            .try_balance(&env.current_contract_address())
+            .is_err()
+        {
+            return Err(Error::InvalidTokenInterface);
         }
 
         storage::set_token(&env, &token);
@@ -457,7 +494,9 @@ impl KeyLeaseRegistry {
     /// restarts the delay, so the exit window can never be shortened. The hash
     /// and the execution ledger timestamp are stored and reported by
     /// [`UpgradeProposed`]; clients can read them with
-    /// [`KeyLeaseRegistry::get_pending_upgrade`].
+    /// [`KeyLeaseRegistry::get_pending_upgrade`]. An all-zero hash is rejected
+    /// with [`Error::InvalidWasmHash`] before anything is stored or published,
+    /// so a placeholder cannot occupy the pending slot for 24 hours.
     ///
     /// The upgrade entry points are deliberately **not** gated on the schema
     /// check: if an upgrade installs the wrong Wasm (for example an older
@@ -472,6 +511,9 @@ impl KeyLeaseRegistry {
     ) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
+        if new_wasm_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(Error::InvalidWasmHash);
+        }
 
         let execute_after = env
             .ledger()
@@ -1307,6 +1349,7 @@ impl KeyLeaseRegistry {
         lease.settled = true;
         storage::save_lease(&env, &lease);
         storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease.lease_id);
         // An approved cancellation pays the provider for served calls, so it is
         // a settlement of that service and belongs in the cumulative totals —
         // otherwise `service_stats` would under-report revenue that left
@@ -1370,13 +1413,188 @@ impl KeyLeaseRegistry {
         Ok(storage::usage_delegate(&env, lease_id))
     }
 
-    /// Transfer a lease to a new consumer, moving the access right and the
-    /// refund path together. Requires the current consumer's auth.
+    /// Propose a two-step lease transfer and return the ledger timestamp at
+    /// which the proposal expires. Requires the current consumer's auth.
     ///
-    /// The transfer is a direct assignment: the new consumer does not have to
-    /// accept it. Because the provider and every settlement path read
-    /// `lease.consumer`, a later settlement refunds `new_consumer` and the old
-    /// consumer loses both the access right and any claim on the deposit.
+    /// This is the safe first half of moving a lease; nothing changes until
+    /// `new_consumer` calls [`KeyLeaseRegistry::accept_lease_transfer`] before
+    /// `expires_at` (`now + LEASE_TRANSFER_WINDOW_SECS`). A mistyped address
+    /// therefore never receives the access right or the refund path. The lease
+    /// stays owned and usable by the current consumer until acceptance.
+    ///
+    /// A new proposal replaces any previous one for the lease and restarts the
+    /// window. Settlement, early-cancellation approval, a direct
+    /// [`KeyLeaseRegistry::transfer_lease`], or a cancellation clears the
+    /// pending proposal. Revocation marks the lease settled and leaves the
+    /// proposal inert: `accept_lease_transfer` rejects it with
+    /// `LeaseNotTransferable`, and the current consumer can still cancel it.
+    ///
+    /// - **Auth:** `consumer`, which must be the lease's current consumer.
+    /// - **Preconditions:** the lease exists, is unsettled, and `new_consumer`
+    ///   differs from the current consumer.
+    /// - **Events:** `lease_transfer_proposed`.
+    /// - **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseNotTransferable`,
+    ///   `InvalidConsumer`, `Overflow`, `SchemaMigrationRequired`,
+    ///   `SchemaVersionUnsupported`.
+    pub fn propose_lease_transfer(
+        env: Env,
+        consumer: Address,
+        lease_id: u64,
+        new_consumer: Address,
+    ) -> Result<u64, Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        if lease.consumer != consumer {
+            return Err(Error::Unauthorized);
+        }
+        if lease.settled {
+            return Err(Error::LeaseNotTransferable);
+        }
+        if lease.consumer == new_consumer {
+            return Err(Error::InvalidConsumer);
+        }
+
+        let now = env.ledger().timestamp();
+        let expires_at = now
+            .checked_add(LEASE_TRANSFER_WINDOW_SECS)
+            .ok_or(Error::Overflow)?;
+        storage::set_pending_lease_transfer(
+            &env,
+            &PendingLeaseTransfer {
+                lease_id,
+                from: consumer.clone(),
+                new_consumer: new_consumer.clone(),
+                proposed_at: now,
+                expires_at,
+            },
+        );
+        LeaseTransferProposed {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: consumer,
+            to: new_consumer,
+            expires_at,
+        }
+        .publish(&env);
+        Ok(expires_at)
+    }
+
+    /// Withdraw the pending lease transfer for `lease_id`. Requires the current
+    /// consumer's auth.
+    ///
+    /// Works whether or not the proposal has expired, so a stale proposal can
+    /// always be cleared explicitly. The lease itself is unchanged.
+    ///
+    /// - **Auth:** `consumer`, which must be the lease's current consumer.
+    /// - **Preconditions:** a transfer proposal is pending for the lease.
+    /// - **Events:** `lease_transfer_canceled`.
+    /// - **Errors:** `LeaseNotFound`, `Unauthorized`, `NoPendingLeaseTransfer`,
+    ///   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+    pub fn cancel_lease_transfer(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        if lease.consumer != consumer {
+            return Err(Error::Unauthorized);
+        }
+        let pending = storage::get_pending_lease_transfer(&env, lease_id)
+            .ok_or(Error::NoPendingLeaseTransfer)?;
+        storage::remove_pending_lease_transfer(&env, lease_id);
+        LeaseTransferCanceled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: consumer,
+            to: pending.new_consumer,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Accept a pending lease transfer and become the lease's consumer.
+    ///
+    /// The second half of the hand-over started by
+    /// [`KeyLeaseRegistry::propose_lease_transfer`]. Only the proposed recipient
+    /// can accept, and only before `expires_at`; the outgoing consumer's
+    /// signature alone can never move the lease, and the recipient's alone can
+    /// never claim it without a live proposal.
+    ///
+    /// - **Auth:** `new_consumer`, which must be the proposed recipient.
+    /// - **Preconditions:** a proposal is pending, it names `new_consumer` and
+    ///   the current consumer as proposer, the lease is unsettled, and
+    ///   `now < expires_at`.
+    /// - **Effects:** stores `new_consumer` as the lease owner, clears the
+    ///   proposal, any pending early-cancellation request, and any usage
+    ///   delegate, then extends the lease TTL by saving it.
+    /// - **Events:** `lease_transfer_accepted` (and `usage_delegate_changed` if
+    ///   a delegate was cleared).
+    /// - **Errors:** `LeaseNotFound`, `NoPendingLeaseTransfer`, `Unauthorized`,
+    ///   `LeaseNotTransferable`, `LeaseTransferExpired`, `SchemaMigrationRequired`,
+    ///   `SchemaVersionUnsupported`.
+    pub fn accept_lease_transfer(
+        env: Env,
+        new_consumer: Address,
+        lease_id: u64,
+    ) -> Result<(), Error> {
+        new_consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        let mut lease = storage::get_lease(&env, lease_id)?;
+        let pending = storage::get_pending_lease_transfer(&env, lease_id)
+            .ok_or(Error::NoPendingLeaseTransfer)?;
+
+        // Only the named recipient may accept, and only a proposal made by the
+        // consumer still on the lease counts.
+        if pending.new_consumer != new_consumer || pending.from != lease.consumer {
+            return Err(Error::Unauthorized);
+        }
+        if lease.settled {
+            return Err(Error::LeaseNotTransferable);
+        }
+        if env.ledger().timestamp() >= pending.expires_at {
+            return Err(Error::LeaseTransferExpired);
+        }
+        if lease.consumer == new_consumer {
+            return Err(Error::InvalidConsumer);
+        }
+
+        if storage::usage_delegate(&env, lease_id).is_some() {
+            change_delegate(&env, &lease, None);
+        }
+        let previous = lease.consumer.clone();
+        lease.consumer = new_consumer.clone();
+        storage::save_lease(&env, &lease);
+        storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease_id);
+
+        LeaseTransferAccepted {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: previous,
+            to: new_consumer,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Transfer a lease directly to a new consumer in one step, moving the
+    /// access right and the refund path together. Requires the current
+    /// consumer's auth.
+    ///
+    /// This is the immediate alternative to the two-step
+    /// [`KeyLeaseRegistry::propose_lease_transfer`] /
+    /// [`KeyLeaseRegistry::accept_lease_transfer`] flow: the new consumer does
+    /// not have to accept it, so a mistyped address permanently receives the
+    /// lease. Prefer the propose-and-accept flow; use this entry point only when
+    /// the recipient is already verified and an immediate move is required.
+    /// A direct transfer clears any pending transfer proposal for the lease.
+    ///
+    /// Because the provider and every settlement path read `lease.consumer`, a
+    /// later settlement refunds `new_consumer` and the old consumer loses both
+    /// the access right and any claim on the deposit.
     ///
     /// Only an unsettled, unrevoked lease can change hands. A settled lease has
     /// no rights left to transfer, and a settled lease is exactly what a
@@ -1408,6 +1626,7 @@ impl KeyLeaseRegistry {
         lease.consumer = new_consumer.clone();
         storage::save_lease(&env, &lease);
         storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease_id);
 
         LeaseTransferred {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -1547,8 +1766,10 @@ impl KeyLeaseRegistry {
         lease.used_calls = verified_calls;
         lease.settled = true;
         storage::save_lease(&env, &lease);
-        // A pending early-cancellation request is moot once the lease settles.
+        // A pending early-cancellation request and pending transfer are moot
+        // once the lease settles.
         storage::remove_cancel_request(&env, lease.lease_id);
+        storage::remove_pending_lease_transfer(&env, lease.lease_id);
 
         storage::save_settlement(
             &env,
@@ -1888,6 +2109,15 @@ impl KeyLeaseRegistry {
     /// accepted.
     pub fn get_pending_admin(env: Env) -> Option<PendingAdminTransfer> {
         storage::get_pending_admin(&env)
+    }
+
+    /// The pending lease transfer for `lease_id`, if any. Pure read.
+    ///
+    /// An expired proposal is still returned (compare `expires_at` with the
+    /// ledger time) until the consumer cancels or replaces it; it can no longer
+    /// be accepted. Settlement, revocation or a direct transfer clears it.
+    pub fn get_pending_lease_transfer(env: Env, lease_id: u64) -> Option<PendingLeaseTransfer> {
+        storage::get_pending_lease_transfer(&env, lease_id)
     }
 
     /// Return the configured escrow token, or `TokenNotSet`.
@@ -2887,6 +3117,11 @@ fn revoke_batch(env: &Env, consumer: Address, ids: soroban_sdk::Vec<u64>) -> Res
         storage::save_lease(env, &lease);
         storage::mark_lease_revoked(env, &lease);
         storage::remove_cancel_request(env, lease.lease_id);
+        // A pending lease transfer is not removed here: the batch footprint
+        // is budgeted to the ledger-write limit, and an extra key per lease
+        // would exceed it. `accept_lease_transfer` rejects a settled lease
+        // with `LeaseNotTransferable`, so the stale proposal is inert until the
+        // consumer cancels or replaces it.
     }
     if total > 0 {
         let token = storage::get_token(env).ok_or(Error::TokenNotSet)?;

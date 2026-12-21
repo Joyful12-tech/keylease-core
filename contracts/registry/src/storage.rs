@@ -16,6 +16,8 @@
 //! | `pause`, `unpause` | extend | — | — |
 //! | `migrate` (when it migrates) | extend | — | — |
 //! | `propose_admin`, `cancel_admin_transfer`, `accept_admin` | extend | — | — |
+//! | `propose_lease_transfer` | — | — | pending transfer entry extends |
+//! | `cancel_lease_transfer`, `accept_lease_transfer` | — | — | extend on accept (save), pending entry removed |
 //! | `set_token` | extend, unless the token is unchanged | — | — |
 //! | `set_service_active`, `update_service` | — | extend (save) | — |
 //! | `set_service_attestor` | — | attestor entry extends when set, is removed when cleared | — |
@@ -77,9 +79,9 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 
 use crate::errors::Error;
 use crate::types::{
-    AttestorSet, CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
-    SettlementFee,
+    AttestorSet, CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingLeaseTransfer,
+    PendingUpgrade, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
+    Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -200,6 +202,11 @@ pub enum DataKey {
     Challenges(u32, u64),
     /// Optional per-service lease limits stored separately from `Service`.
     ServiceLimits(u64),
+    /// Pending two-step lease transfer by lease id (persistent storage).
+    ///
+    /// Appended; an absent key means no transfer proposal is pending, so
+    /// existing lease entries and older data need no migration.
+    PendingLeaseTransfer(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +1049,36 @@ pub fn save_cancel_request(env: &Env, request: &CancelRequest) {
     env.storage()
         .persistent()
         .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+}
+
+// ---------------------------------------------------------------------------
+// Two-step lease transfers
+// ---------------------------------------------------------------------------
+
+/// Store a pending lease transfer, replacing any previous proposal for the
+/// same lease, and keep the entry alive on the standard persistent horizon.
+pub fn set_pending_lease_transfer(env: &Env, pending: &PendingLeaseTransfer) {
+    let key = DataKey::PendingLeaseTransfer(pending.lease_id);
+    env.storage().persistent().set(&key, pending);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+}
+
+/// Pure lookup for a lease's pending transfer proposal. An absent entry means
+/// no transfer is pending; reads extend nothing.
+pub fn get_pending_lease_transfer(env: &Env, lease_id: u64) -> Option<PendingLeaseTransfer> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PendingLeaseTransfer(lease_id))
+}
+
+/// Remove a pending lease transfer after acceptance, cancellation, or a
+/// terminal lease action (settlement, revocation, or a direct transfer).
+pub fn remove_pending_lease_transfer(env: &Env, lease_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PendingLeaseTransfer(lease_id));
 }
 
 /// Look up a settlement without refreshing either its own TTL or the fee TTL.
