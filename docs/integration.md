@@ -337,8 +337,9 @@ compromising an enforcement tier does not compromise escrowed funds.
 
 ### Verifying a lease in TypeScript
 
-[`examples/consumer/verify-lease.ts`](../examples/consumer/verify-lease.ts) is a
-runnable Testnet example. It takes the address your SEP-10 flow proved, reads the
+[The `verify-lease.ts` consumer example](
+https://github.com/KeyLease-Security/keylease-core/blob/main/examples/consumer/verify-lease.ts
+) is a runnable Testnet example. It takes the address your SEP-10 flow proved, reads the
 lease and service over Soroban RPC, checks `settled`, `expires_at`, ownership,
 `service_id` binding, service status and remaining quota, and fails closed when
 the RPC is unreachable. The core check is:
@@ -573,7 +574,11 @@ Every id you can filter on is in the table above; event names, topics and payloa
 fields are part of the ABI and are listed in the
 [contract reference](contract-reference.md#events).
 
-### Event schema evolution and deprecation policy {#event-schema-version}
+<!-- markdownlint-disable MD033 -->
+<a id="event-schema-version"></a>
+<!-- markdownlint-enable MD033 -->
+
+### Event schema evolution and deprecation policy
 
 Every payload includes a `schema_version` key (`u32`), and the contract also
 publishes it as on-chain metadata under `eventSchemaVersion`. The number
