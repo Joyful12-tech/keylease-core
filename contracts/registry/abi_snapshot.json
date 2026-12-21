@@ -352,6 +352,32 @@
   },
   {
     "function_v0": {
+      "doc": "Permanently retire a service. Existing leases keep their settlement,\\nchallenge, cancellation and revocation paths; no new lease or service\\nconfiguration change is accepted after this point. Repeating the call\\nis an idempotent success that republishes the retirement event.",
+      "name": "retire_service",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.",
       "name": "update_service",
       "inputs": [
@@ -1470,6 +1496,62 @@
   },
   {
     "function_v0": {
+      "doc": "Whether the service has been permanently retired. Pure view.",
+      "name": "is_service_retired",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "bool",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "List lease ids currently owned by `consumer`, in ascending creation order.\\nTransfers are reflected immediately; the view consumes stale former-owner\\nentries and never extends the index or lease TTLs.",
+      "name": "leases_for_consumer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "after",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "ConsumerLeasePage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Fetch a lease. Pure read: never extends a TTL.\\n\\nUse [`KeyLeaseRegistry::bump_lease`] to keep an entry alive.",
       "name": "get_lease",
       "inputs": [
@@ -2159,6 +2241,34 @@
   },
   {
     "udt_struct_v0": {
+      "doc": "One page of a consumer's currently owned lease ids.",
+      "lib": "",
+      "name": "ConsumerLeasePage",
+      "fields": [
+        {
+          "doc": "`true` once the consumer's index is exhausted; `next == 0` means no index.",
+          "name": "done",
+          "type_": "bool"
+        },
+        {
+          "doc": "Lease ids the consumer owns right now, ascending by id.",
+          "name": "lease_ids",
+          "type_": {
+            "vec": {
+              "element_type": "u64"
+            }
+          }
+        },
+        {
+          "doc": "How many index entries this call consumed. Pass it back as `after`.",
+          "name": "next",
+          "type_": "u32"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
       "doc": "What [`crate::KeyLeaseRegistry::preview_settlement`] computes for a lease,\\nwithout proposing anything.\\n\\nThe amounts are the split `settle_lease` would save at the same ledger\\ntime for the same `verified_calls`: `earned` is the gross amount for the\\nverified calls at the lease's locked rate, `protocol_fee` is withheld from\\nit, `payout` is what the provider would receive, and `refund` is the\\nunused deposit the consumer would get back. `challengeable_until` is when\\na proposal made now could first be finalized, so it drifts as the ledger\\nadvances.",
       "lib": "",
       "name": "SettlementPreview",
@@ -2484,6 +2594,37 @@
           "doc": "New status: `true` accepts new leases, `false` only lets existing ones settle.",
           "name": "is_active",
           "type_": "bool",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when a provider permanently retires a service.",
+      "lib": "",
+      "name": "ServiceRetired",
+      "prefix_topics": [
+        "service_retired"
+      ],
+      "params": [
+        {
+          "doc": "Service that was retired.",
+          "name": "service_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Provider that owns the service.",
+          "name": "provider",
+          "type_": "address",
           "location": "data"
         }
       ],
@@ -3815,6 +3956,11 @@
           "doc": "The pending lease transfer is past its `expires_at` and can no longer\\nbe accepted. The current consumer must propose again.",
           "name": "LeaseTransferExpired",
           "value": 63
+        },
+        {
+          "doc": "The provider retired the service, so it can no longer be used for new leases.",
+          "name": "ServiceRetired",
+          "value": 64
         }
       ]
     }

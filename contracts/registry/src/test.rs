@@ -20,8 +20,8 @@ use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
     LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
-    EVENT_SCHEMA_VERSION,
+    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
+    UpgradeProposed, EVENT_SCHEMA_VERSION,
 };
 use crate::storage::{
     self, DataKey, LEDGER_BUMP_EXTEND, LEDGER_BUMP_THRESHOLD, LEGACY_SCHEMA_VERSION,
@@ -818,6 +818,133 @@ fn test_set_service_active_is_idempotent_and_announces_every_call() {
             "call {attempt} must leave the service inactive"
         );
     }
+}
+
+#[test]
+fn test_retire_service_is_provider_only_and_idempotent_with_a_view_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let registry_id = ctx.registry_id();
+    let event = ServiceRetired {
+        service_id,
+        schema_version: EVENT_SCHEMA_VERSION,
+        provider: ctx.provider.clone(),
+    };
+    let impostor = Address::generate(&env);
+
+    assert_eq!(
+        ctx.registry.try_retire_service(&impostor, &service_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+    assert_single_event(&env, &registry_id, &event);
+    assert!(ctx.registry.is_service_retired(&service_id));
+    assert!(!ctx.registry.get_service(&service_id).is_active);
+
+    // Retrying after a lost response is safe and confirms the one-way state.
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+    assert_single_event(&env, &registry_id, &event);
+    assert!(ctx.registry.is_service_retired(&service_id));
+}
+
+#[test]
+fn test_retired_service_rejects_all_configuration_and_new_leases() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+
+    assert_eq!(
+        ctx.registry
+            .try_set_service_active(&ctx.provider, &service_id, &true),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_active(&ctx.provider, &service_id, &false),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_update_service(&ctx.provider, &service_id, &RATE, &endpoint_hash(&env)),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestor(&ctx.provider, &service_id, &None),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_attestors(&ctx.provider, &service_id, &None),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_limits(&ctx.provider, &service_id, &20, &3_600),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &10, &3_600),
+        Err(Ok(Error::ServiceRetired))
+    );
+    assert_eq!(ctx.registry.lease_count(), 0);
+}
+
+#[test]
+fn test_retirement_preserves_every_existing_lease_lifecycle() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let settled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let challenged = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let finalized = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let cancelled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let revoked = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+
+    ctx.registry.retire_service(&ctx.provider, &service_id);
+    ctx.registry.settle_lease(&ctx.provider, &settled, &10);
+    ctx.registry.request_early_cancel(&ctx.consumer, &cancelled);
+    ctx.registry
+        .approve_early_cancel(&ctx.provider, &cancelled, &4);
+    assert!(ctx.registry.get_lease(&cancelled).settled);
+
+    env.ledger().set_timestamp(1_100);
+    ctx.registry.settle_lease(&ctx.provider, &challenged, &5);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &challenged, &evidence_hash(&env));
+    assert_eq!(
+        ctx.registry.get_settlement(&challenged).state,
+        SettlementState::Challenged
+    );
+
+    ctx.registry.settle_lease(&ctx.provider, &finalized, &10);
+    finalize_after_challenge_window(&env, &ctx, &finalized);
+    assert_eq!(
+        ctx.registry.get_settlement(&finalized).state,
+        SettlementState::Finalized
+    );
+
+    let expiry = ctx.registry.get_lease(&revoked).expires_at;
+    env.ledger().set_timestamp(expiry + GRACE);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &revoked);
+    assert_eq!(
+        ctx.registry.get_lease_bundle(&revoked).status,
+        LeaseStatus::Revoked
+    );
 }
 
 #[test]
@@ -2415,6 +2542,88 @@ fn test_services_for_provider_is_a_view() {
     assert_eq!(ctx.registry.service_count(), counter_before);
     assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
     assert!(env.events().all().events().is_empty());
+}
+
+#[test]
+fn test_leases_for_consumer_lists_in_order_and_follows_transfers() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let first = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    let second = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    let third = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+
+    let first_page = ctx.registry.leases_for_consumer(&ctx.consumer, &0, &2);
+    assert_eq!(
+        first_page.lease_ids,
+        Vec::from_slice(&env, &[first, second])
+    );
+    assert_eq!(first_page.next, 2);
+    assert!(!first_page.done);
+    let last_page = ctx
+        .registry
+        .leases_for_consumer(&ctx.consumer, &first_page.next, &2);
+    assert_eq!(last_page.lease_ids, Vec::from_slice(&env, &[third]));
+    assert_eq!(last_page.next, 3);
+    assert!(last_page.done);
+
+    let recipient = Address::generate(&env);
+    ctx.registry
+        .transfer_lease(&ctx.consumer, &second, &recipient);
+    let former_owner = ctx.registry.leases_for_consumer(&ctx.consumer, &0, &10);
+    assert_eq!(
+        former_owner.lease_ids,
+        Vec::from_slice(&env, &[first, third])
+    );
+    let new_owner = ctx.registry.leases_for_consumer(&recipient, &0, &10);
+    assert_eq!(new_owner.lease_ids, Vec::from_slice(&env, &[second]));
+}
+
+#[test]
+fn test_leases_for_consumer_handles_unknown_owners_and_bounds_pages() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let stranger = Address::generate(&env);
+    let empty = ctx.registry.leases_for_consumer(&stranger, &0, &10);
+    assert!(empty.lease_ids.is_empty());
+    assert_eq!(empty.next, 0);
+    assert!(empty.done);
+
+    assert_eq!(
+        ctx.registry.try_leases_for_consumer(&ctx.consumer, &0, &0),
+        Err(Ok(Error::InvalidLimit))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_leases_for_consumer(&ctx.consumer, &0, &(MAX_PAGE_SIZE + 1)),
+        Err(Ok(Error::InvalidLimit))
+    );
+}
+
+#[test]
+fn test_leases_for_consumer_does_not_extend_index_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    let index_key = DataKey::ConsumerLeases(ctx.consumer.clone());
+
+    let now = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(now + LEDGERS_PAST_BUMP_THRESHOLD);
+    let before = persistent_ttl(&env, &ctx.registry_id(), &index_key);
+    assert!(before < LEDGER_BUMP_THRESHOLD);
+
+    ctx.registry
+        .leases_for_consumer(&ctx.consumer, &0, &MAX_PAGE_SIZE);
+    assert_eq!(persistent_ttl(&env, &ctx.registry_id(), &index_key), before);
 }
 
 // ---------------------------------------------------------------------------
@@ -7535,7 +7744,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 63] = [
+const ERROR_ABI: [(u32, Error); 64] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -7599,6 +7808,7 @@ const ERROR_ABI: [(u32, Error); 63] = [
     (61, Error::InvalidTokenInterface),
     (62, Error::NoPendingLeaseTransfer),
     (63, Error::LeaseTransferExpired),
+    (64, Error::ServiceRetired),
 ];
 
 #[test]

@@ -711,6 +711,30 @@ index key means reading the record — the cost it exists to avoid. A provider t
 needs a durable index across months of inactivity is the case an explicit index
 bump would serve, and it is not implemented here.
 
+### Consumer lease discovery
+
+`leases_for_consumer(consumer, after, limit)` returns a bounded page of lease
+ids in ascending creation order. `limit` must be between 1 and `MAX_PAGE_SIZE`;
+`after` is the zero-based position in that consumer's append-only index, and
+the response's `next` value is the cursor for the following page. `done` means
+the index has no more entries. A page may contain fewer current lease ids than
+its requested limit because transferred leases remain as stale entries in the
+former owner's index; the read filters those against `Lease.consumer` and
+advances `next` across every inspected entry. The new owner sees the transferred
+lease in their own index. As with provider pages, this read does not extend TTLs.
+
+### Permanent service retirement
+
+The service provider can call `retire_service` once a listing must be shut down
+permanently. Retirement pauses the service and stores a separate permanent
+marker, leaving the existing `Service` storage shape unchanged. `is_service_retired`
+exposes that state. Retired services reject activation, service configuration
+updates and new leases; the provider cannot reactivate or reconfigure one.
+Leases created before retirement retain their normal settlement, challenge,
+cancellation and consumer refund paths. The `service_retired` event records the
+service id, provider and event schema version. Repeating retirement is an
+idempotent success and republishes the event.
+
 ## Read next
 
 - [Contract reference](contract-reference.md) — every entry point, parameter and error.

@@ -159,4 +159,6 @@ pub enum Error {
     /// The pending lease transfer is past its `expires_at` and can no longer
     /// be accepted. The current consumer must propose again.
     LeaseTransferExpired = 63,
+    /// The provider retired the service, so it can no longer be used for new leases.
+    ServiceRetired = 64,
 }

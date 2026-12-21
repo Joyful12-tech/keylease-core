@@ -116,13 +116,13 @@ pub use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
     LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
-    UsageDelegateChanged, EVENT_SCHEMA_VERSION,
+    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
+    UpgradeProposed, UsageDelegateChanged, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
-    EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
+    ConsumerLeasePage, EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
     PendingAdminTransfer, PendingLeaseTransfer, PendingUpgrade, ProtocolConstants,
     ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
     SettlementFee, SettlementPreview, SettlementState, ThresholdUsageAttestation, UsageAttestation,
@@ -851,6 +851,9 @@ impl KeyLeaseRegistry {
         if service.provider != provider {
             return Err(Error::Unauthorized);
         }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
         service.is_active = is_active;
         storage::save_service(&env, &service);
         ServiceStatusChanged {
@@ -861,6 +864,36 @@ impl KeyLeaseRegistry {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Permanently retire a service. Existing leases keep their settlement,
+    /// challenge, cancellation and revocation paths; no new lease or service
+    /// configuration change is accepted after this point. Repeating the call
+    /// is an idempotent success that republishes the retirement event.
+    pub fn retire_service(env: Env, provider: Address, service_id: u64) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let mut service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        service.is_active = false;
+        storage::retire_service(&env, service_id);
+        storage::save_service(&env, &service);
+        ServiceRetired {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Whether the service has been permanently retired. Pure view.
+    pub fn is_service_retired(env: Env, service_id: u64) -> Result<bool, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::is_service_retired(&env, service_id))
     }
 
     /// Update the rate_per_call and/or endpoint_hash for a service.
@@ -886,6 +919,9 @@ impl KeyLeaseRegistry {
         let mut service = storage::get_service(&env, service_id)?;
         if service.provider != provider {
             return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
         }
         if rate_per_call <= 0 {
             return Err(Error::InvalidRate);
@@ -944,6 +980,9 @@ impl KeyLeaseRegistry {
         if service.provider != provider {
             return Err(Error::Unauthorized);
         }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
 
         if let Some(ref key) = attestor {
             if key.to_array() == [0u8; 32] {
@@ -988,6 +1027,9 @@ impl KeyLeaseRegistry {
         if service.provider != provider {
             return Err(Error::Unauthorized);
         }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
 
         if let Some(ref cfg) = config {
             validate_attestor_set(cfg)?;
@@ -1022,6 +1064,9 @@ impl KeyLeaseRegistry {
         let service = storage::get_service(&env, service_id)?;
         if service.provider != provider {
             return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
         }
         if max_duration_secs > MAX_LEASE_DURATION_SECS {
             return Err(Error::DurationTooLong);
@@ -2191,6 +2236,21 @@ impl KeyLeaseRegistry {
         storage::get_provider_services(&env, &provider, after, limit)
     }
 
+    /// List lease ids currently owned by `consumer`, in ascending creation order.
+    /// Transfers are reflected immediately; the view consumes stale former-owner
+    /// entries and never extends the index or lease TTLs.
+    pub fn leases_for_consumer(
+        env: Env,
+        consumer: Address,
+        after: u32,
+        limit: u32,
+    ) -> Result<ConsumerLeasePage, Error> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(Error::InvalidLimit);
+        }
+        storage::get_consumer_leases(&env, &consumer, after, limit)
+    }
+
     /// Fetch a lease. Pure read: never extends a TTL.
     ///
     /// Use [`KeyLeaseRegistry::bump_lease`] to keep an entry alive.
@@ -2763,6 +2823,9 @@ fn mint_lease(
     }
 
     let service = storage::get_service(env, service_id)?;
+    if storage::is_service_retired(env, service_id) {
+        return Err(Error::ServiceRetired);
+    }
     if !service.is_active {
         return Err(Error::ServiceInactive);
     }

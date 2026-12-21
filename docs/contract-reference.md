@@ -445,6 +445,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `accept_admin` | `(new_admin: Address) -> Result<(), Error>` | Accept a pending admin transfer and become the registry admin. |
 | `register_service` | `(provider: Address, rate_per_call: i128, endpoint_hash: BytesN<32>) -> Result<u64, Error>` | Publish a new leasable service and return its `service_id`. |
 | `set_service_active` | `(provider: Address, service_id: u64, is_active: bool) -> Result<(), Error>` | Activate or deactivate a service. |
+| `retire_service` | `(provider: Address, service_id: u64) -> Result<(), Error>` | Permanently retire a service. |
 | `update_service` | `(provider: Address, service_id: u64, rate_per_call: i128, endpoint_hash: BytesN<32>) -> Result<(), Error>` | Update the rate_per_call and/or endpoint_hash for a service. |
 | `set_service_attestor` | `(provider: Address, service_id: u64, attestor: Option<BytesN<32>>) -> Result<(), Error>` | Opt a service into, out of, or onto a different settlement attestor. |
 | `set_service_attestors` | `(provider: Address, service_id: u64, config: Option<AttestorSet>) -> Result<(), Error>` | Configure, rotate, or clear an M-of-N threshold attestor set for a service. |
@@ -487,6 +488,8 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_service_attestor` | `(service_id: u64) -> Option<BytesN<32>>` | Fetch the single-key settlement attestor configured for `service_id`, if any. |
 | `get_service_attestors` | `(service_id: u64) -> Option<AttestorSet>` | Fetch the M-of-N threshold attestor configuration for `service_id`, if any. |
 | `services_for_provider` | `(provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | List the services `provider` owns, oldest first, one bounded page at a time. |
+| `is_service_retired` | `(service_id: u64) -> Result<bool, Error>` | Whether the service has been permanently retired. |
+| `leases_for_consumer` | `(consumer: Address, after: u32, limit: u32) -> Result<ConsumerLeasePage, Error>` | List lease ids currently owned by `consumer`, in ascending creation order. |
 | `get_lease` | `(lease_id: u64) -> Result<Lease, Error>` | Fetch a lease. |
 | `get_lease_bundle` | `(lease_id: u64) -> Result<LeaseBundle, Error>` | Fetch a lease and its derived admission state in a single read. |
 | `quote_lease` | `(service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | Predict what `KeyLeaseRegistry::create_lease` would lock, without auth or a transfer. |
@@ -863,10 +866,28 @@ Pause or resume **new** leases for a service.
   without appending to it — the only way to keep a catalogue discoverable without
   registering anything new.
 - **Events:** `service_status_changed { service_id, provider, is_active }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`.
 - **Notes:** existing leases stay valid and settleable. Deactivation only blocks
   `create_lease` for new allotments; existing leases remain governed by their
   original terms.
+
+### `retire_service`
+
+```rust
+pub fn retire_service(env: Env, provider: Address, service_id: u64) -> Result<(), Error>
+```
+
+Permanently stop a service while preserving leases already created for it.
+
+- **Caller / auth:** the provider that owns the service.
+- **State:** marks the service inactive and writes a separate, one-way retirement
+  marker. Existing service and lease storage shapes are unchanged.
+- **Events:** `service_retired { service_id, schema_version, provider }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** repeated calls succeed and emit the event again. Retired services
+  reject activation, configuration updates and new leases; existing leases keep
+  their settlement, challenge, cancellation and refund paths.
 
 ### `update_service`
 
@@ -888,7 +909,7 @@ Update `rate_per_call` and `endpoint_hash` for an existing service.
   `save_service`.
 - **Events:** `service_rate_updated { schema_version, service_id, provider,
   rate_per_call, endpoint_hash }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidRate`, `RateTooHigh`,
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `InvalidRate`, `RateTooHigh`,
   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** existing leases keep their original `rate_per_call` and
   `locked_deposit`; only new leases use the updated rate.
@@ -913,8 +934,8 @@ service's leases.
 - **State:** sets or clears `ServiceAttestor(service_id)`.
 - **Events:** `service_attestor_set { schema_version, service_id, provider,
   attestor }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidAttestorKey`,
-  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`,
+  `InvalidAttestorKey`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** when `Some(key)` is set, `settle_lease` returns
   `AttestationRequired` and settlements must use `settle_lease_attested`. An
   all-zero 32-byte key fails with `InvalidAttestorKey` because it cannot verify
@@ -943,7 +964,7 @@ service.
   `ServiceAttestor(service_id)` when `Some`; removes `ServiceAttestorSet` when
   `None`. Takes effect immediately for all unsettled leases of the service.
 - **Events:** `service_attestors_set { service_id, provider, config }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidAttestorConfig`,
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `InvalidAttestorConfig`,
   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Views:** `get_service_attestor(service_id)` and
   `get_service_attestors(service_id)` return the active single or threshold
@@ -981,7 +1002,7 @@ Configure or clear per-service maximum calls and duration for new leases.
 
 - **Caller / auth:** `provider` (must own `service_id`).
 - **Events:** `service_limits_set`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `DurationTooLong` (when
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `DurationTooLong` (when
   `max_duration_secs > MAX_LEASE_DURATION_SECS`).
 - **Notes:** Stored separately from `Service` under
   `DataKey::ServiceLimits(service_id)`. Passing `0` leaves a dimension unset;
@@ -1036,8 +1057,8 @@ Lock a deposit and mint a time-bound lease.
   taken at creation, so indexers can interpret `locked_deposit` without reading
   the service at the event's ledger.
 - **Errors:** `InvalidCalls`, `InvalidDuration`, `DurationTooLong`,
-  `ServiceNotFound`, `ServiceInactive`, `InvalidRate`, `TokenNotSet`, `Overflow`,
-  `DepositTooLarge`.
+  `ServiceNotFound`, `ServiceInactive`, `ServiceRetired`, `InvalidRate`,
+  `TokenNotSet`, `Overflow`, `DepositTooLarge`.
 
 `create_lease_with_reference(consumer, service_id, requested_calls,
 duration_secs, reference_hash)` is identical except the consumer-chosen
@@ -1048,13 +1069,48 @@ without a separate mapping. All zeroes means no reference — the value plain
 `create_lease_for_with_reference` is the delegated equivalent. Existing call
 signatures are unchanged.
 
+### `create_lease_for_with_reference`
+
+```rust
+pub fn create_lease_for_with_reference(
+    env: Env,
+    delegate: Address,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Create a referenced lease for a consumer when the caller is an authorized
+usage delegate. The delegate and consumer both authorize the call; lease
+validation, escrow and reference handling match `create_lease_with_reference`.
+
+### `create_lease_with_reference`
+
+```rust
+pub fn create_lease_with_reference(
+    env: Env,
+    consumer: Address,
+    service_id: u64,
+    requested_calls: u32,
+    duration_secs: u64,
+    reference_hash: BytesN<32>,
+) -> Result<u64, Error>
+```
+
+Create a lease with a consumer-chosen 32-byte reconciliation reference. It has
+the same authorization and validation rules as `create_lease`; the reference is
+stored on the lease and included in `lease_created`.
+
 The deposit is bounded twice, and the two rejections mean different things.
 `Overflow` says `rate_per_call x requested_calls` does not fit `i128`.
 `DepositTooLarge` says it fits and is still more than one lease may lock. The
 bound is checked after the multiplication and before the lease id is allocated
 or the token is called, so a rejected lease moves nothing and consumes no id.
 
-### `create_lease_with_reference`
+### `create_lease_with_reference` — contract interface
 
 ```rust
 pub fn create_lease_with_reference(
@@ -1199,7 +1255,7 @@ employer, a treasury, or a build system paying for a team member).
   against the lease, and the **consumer** owns the refund path, including for a
   lease they never paid the fee for.
 
-### `create_lease_for_with_reference`
+### `create_lease_for_with_reference` — contract interface
 
 ```rust
 pub fn create_lease_for_with_reference(
@@ -1434,7 +1490,7 @@ the service's registered `AttestorSet`.
   `DuplicateAttestorSignature`, `UnknownAttestor`, `InvalidAttestorOrder`,
   `InvalidAttestorConfig`, plus the `settle_lease` settlement errors.
 
-### `finalize_settlements`
+### `finalize_settlements` — batch interface
 
 ```rust
 pub fn finalize_settlements(env: Env, lease_ids: Vec<u64>) -> Result<(), Error>
@@ -1477,6 +1533,17 @@ window closed — before any token transfer, so the batch is all-or-nothing and
 one invalid id rejects the whole call with no funds moved. Empty or oversized
 batches return `InvalidBatchSize`; duplicates return `DuplicateLeaseId`. Each
 finalized lease emits its own `lease_settled` event, in batch order.
+
+### `finalize_settlements`
+
+```rust
+pub fn finalize_settlements(env: Env, lease_ids: Vec<u64>) -> Result<(), Error>
+```
+
+Finalize 1 to `MAX_FINALIZE_BATCH` distinct pending settlements atomically.
+Every lease is validated before transfers begin; failures leave the entire batch
+unchanged. The call is permissionless and emits one `lease_settled` event per
+finalized lease.
 
 ### `challenge_settlement`
 
@@ -1747,6 +1814,8 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `lease_count` | `(env) -> u64` | total leases ever created |
 | `get_service` | `(env, service_id: u64) -> Result<Service, Error>` | the `Service`, else `ServiceNotFound` |
 | `services_for_provider` | `(env, provider: Address, after: u32, limit: u32) -> Result<ProviderServicePage, Error>` | one bounded page of the provider's service ids, else `InvalidLimit` |
+| `is_service_retired` | `(env, service_id: u64) -> Result<bool, Error>` | permanent retirement state, else `ServiceNotFound` |
+| `leases_for_consumer` | `(env, consumer: Address, after: u32, limit: u32) -> Result<ConsumerLeasePage, Error>` | current lease ids in ascending order; transfer-stale ids are skipped; else `InvalidLimit` |
 | `get_lease` | `(env, lease_id: u64) -> Result<Lease, Error>` | the `Lease`, else `LeaseNotFound` |
 | `get_lease_bundle` | `(env, lease_id: u64) -> Result<LeaseBundle, Error>` | lease, status, remaining calls, locked balance and optional settlement; else `LeaseNotFound` |
 | `quote_lease` | `(env, service_id: u64, requested_calls: u32, duration_secs: u64) -> Result<LeaseQuote, Error>` | the `locked_deposit` and `expires_at` `create_lease` would produce |
@@ -1901,6 +1970,7 @@ because topics are positional and indexers filter on them.
 | `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
+| `service_retired` | `service_id` | `schema_version`, `provider` |
 | `service_rate_updated` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_attestor_set` | `service_id` | `schema_version`, `provider`, `attestor` |
 | `service_attestors_set` | `service_id` | `schema_version`, `provider`, `config` |
@@ -2389,6 +2459,7 @@ table together.
 | 61 | `InvalidTokenInterface` | The address passed to `set_token` did not answer the read-only SEP-41 `balance` probe. |
 | 62 | `NoPendingLeaseTransfer` | No lease transfer proposal is pending for the lease. |
 | 63 | `LeaseTransferExpired` | The pending lease transfer is past its `expires_at` and can no longer be accepted. |
+| 64 | `ServiceRetired` | The provider retired the service, so it can no longer be used for new leases. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI
