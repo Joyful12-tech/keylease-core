@@ -122,6 +122,7 @@ pub use crate::events::{
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
     AttestorSet, AttestorSignature, BundleSettlement, CancelRequest, ChallengePage,
+    ConsumerLeasePage,
     EarlyCancelPreview, Lease, LeaseBundle, LeasePage, LeaseQuote, LeaseStatus,
     PendingAdminTransfer, PendingLeaseTransfer, PendingUpgrade, ProtocolConstants,
     ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,

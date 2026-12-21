@@ -64,7 +64,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
@@ -79,9 +79,9 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 
 use crate::errors::Error;
 use crate::types::{
-    AttestorSet, CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingLeaseTransfer,
-    PendingUpgrade, ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats,
-    Settlement, SettlementFee,
+    AttestorSet, CancelRequest, ConsumerLeasePage, Lease, LeasePage, PendingAdminTransfer,
+    PendingLeaseTransfer, PendingUpgrade, ProviderServicePage, Service, ServiceLimits, ServicePage,
+    ServiceStats, Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -207,6 +207,10 @@ pub enum DataKey {
     /// Appended; an absent key means no transfer proposal is pending, so
     /// existing lease entries and older data need no migration.
     PendingLeaseTransfer(u64),
+    /// One-way retirement marker, kept alongside the service while it is bumped.
+    ServiceRetired(u64),
+    /// Ascending lease-id index for each current consumer, lazily filtered after transfers.
+    ConsumerLeases(Address),
 }
 
 // ---------------------------------------------------------------------------

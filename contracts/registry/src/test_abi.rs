@@ -108,6 +108,8 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
     entries.push(ScSpecEntry::from_xdr(crate::ChallengePage::spec_xdr(), Limits::none()).unwrap());
     entries.push(ScSpecEntry::from_xdr(crate::ServiceLimits::spec_xdr(), Limits::none()).unwrap());
     entries
+        .push(ScSpecEntry::from_xdr(crate::ConsumerLeasePage::spec_xdr(), Limits::none()).unwrap());
+    entries
         .push(ScSpecEntry::from_xdr(crate::SettlementPreview::spec_xdr(), Limits::none()).unwrap());
     entries.push(
         ScSpecEntry::from_xdr(crate::EarlyCancelPreview::spec_xdr(), Limits::none()).unwrap(),

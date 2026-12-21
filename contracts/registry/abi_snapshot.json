@@ -2241,6 +2241,34 @@
   },
   {
     "udt_struct_v0": {
+      "doc": "One page of a consumer's currently owned lease ids.",
+      "lib": "",
+      "name": "ConsumerLeasePage",
+      "fields": [
+        {
+          "doc": "`true` once the consumer's index is exhausted; `next == 0` means no index.",
+          "name": "done",
+          "type_": "bool"
+        },
+        {
+          "doc": "Lease ids the consumer owns right now, ascending by id.",
+          "name": "lease_ids",
+          "type_": {
+            "vec": {
+              "element_type": "u64"
+            }
+          }
+        },
+        {
+          "doc": "How many index entries this call consumed. Pass it back as `after`.",
+          "name": "next",
+          "type_": "u32"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
       "doc": "What [`crate::KeyLeaseRegistry::preview_settlement`] computes for a lease,\\nwithout proposing anything.\\n\\nThe amounts are the split `settle_lease` would save at the same ledger\\ntime for the same `verified_calls`: `earned` is the gross amount for the\\nverified calls at the lease's locked rate, `protocol_fee` is withheld from\\nit, `payout` is what the provider would receive, and `refund` is the\\nunused deposit the consumer would get back. `challengeable_until` is when\\na proposal made now could first be finalized, so it drifts as the ledger\\nadvances.",
       "lib": "",
       "name": "SettlementPreview",
@@ -3928,6 +3956,11 @@
           "doc": "The pending lease transfer is past its `expires_at` and can no longer\\nbe accepted. The current consumer must propose again.",
           "name": "LeaseTransferExpired",
           "value": 63
+        },
+        {
+          "doc": "The provider retired the service, so it can no longer be used for new leases.",
+          "name": "ServiceRetired",
+          "value": 64
         }
       ]
     }

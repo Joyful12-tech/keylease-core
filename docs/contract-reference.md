@@ -2459,6 +2459,7 @@ table together.
 | 61 | `InvalidTokenInterface` | The address passed to `set_token` did not answer the read-only SEP-41 `balance` probe. |
 | 62 | `NoPendingLeaseTransfer` | No lease transfer proposal is pending for the lease. |
 | 63 | `LeaseTransferExpired` | The pending lease transfer is past its `expires_at` and can no longer be accepted. |
+| 64 | `ServiceRetired` | The provider retired the service, so it can no longer be used for new leases. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

@@ -7744,7 +7744,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 63] = [
+const ERROR_ABI: [(u32, Error); 64] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -7808,6 +7808,7 @@ const ERROR_ABI: [(u32, Error); 63] = [
     (61, Error::InvalidTokenInterface),
     (62, Error::NoPendingLeaseTransfer),
     (63, Error::LeaseTransferExpired),
+    (64, Error::ServiceRetired),
 ];
 
 #[test]
