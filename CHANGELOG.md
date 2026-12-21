@@ -10,6 +10,12 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 
 ### Added
 
+- Permanent provider-only service retirement with a view and event. Retired
+  services cannot be reactivated, reconfigured or used for new leases, while
+  leases created before retirement keep their existing lifecycle paths.
+- Bounded `leases_for_consumer` pages, ordered by lease id and backed by an
+  additive consumer index that follows transfers without changing lease layout.
+
 - Bounded batch `finalize_settlements` entry point (up to 5 leases,
   permissionless, all-or-nothing validation before any transfer, duplicate
   ids rejected), so a keeper releases settled escrow in one transaction.

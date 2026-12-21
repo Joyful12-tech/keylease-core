@@ -145,4 +145,6 @@ pub enum Error {
     /// The single-key attestor public key is all zeroes, which cannot verify
     /// any Ed25519 signature and would block every attested settlement.
     InvalidAttestorKey = 58,
+    /// The service was permanently retired and cannot be changed or leased.
+    ServiceRetired = 59,
 }

@@ -352,6 +352,32 @@
   },
   {
     "function_v0": {
+      "doc": "Permanently retire a service. Existing leases keep their settlement,\\nchallenge, cancellation and revocation paths; no new lease or service\\nconfiguration change is accepted after this point. Repeating the call\\nis an idempotent success that republishes the retirement event.",
+      "name": "retire_service",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.",
       "name": "update_service",
       "inputs": [
@@ -1353,6 +1379,62 @@
             "ok_type": {
               "udt": {
                 "name": "ProviderServicePage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Whether the service has been permanently retired. Pure view.",
+      "name": "is_service_retired",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "bool",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "List lease ids currently owned by `consumer`, in ascending creation order.\\nTransfers are reflected immediately; the view consumes stale former-owner\\nentries and never extends the index or lease TTLs.",
+      "name": "leases_for_consumer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "after",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "ConsumerLeasePage"
               }
             },
             "error_type": "error"
@@ -2377,6 +2459,37 @@
           "doc": "New status: `true` accepts new leases, `false` only lets existing ones settle.",
           "name": "is_active",
           "type_": "bool",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when a provider permanently retires a service.",
+      "lib": "",
+      "name": "ServiceRetired",
+      "prefix_topics": [
+        "service_retired"
+      ],
+      "params": [
+        {
+          "doc": "Service that was retired.",
+          "name": "service_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Provider that owns the service.",
+          "name": "provider",
+          "type_": "address",
           "location": "data"
         }
       ],
@@ -3566,6 +3679,11 @@
           "doc": "The single-key attestor public key is all zeroes, which cannot verify\\nany Ed25519 signature and would block every attested settlement.",
           "name": "InvalidAttestorKey",
           "value": 58
+        },
+        {
+          "doc": "The service was permanently retired and cannot be changed or leased.",
+          "name": "ServiceRetired",
+          "value": 59
         }
       ]
     }

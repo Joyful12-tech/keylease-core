@@ -188,6 +188,18 @@ pub struct ProviderServicePage {
     pub done: bool,
 }
 
+/// One page of a consumer's currently owned lease ids.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsumerLeasePage {
+    /// Lease ids the consumer owns right now, ascending by id.
+    pub lease_ids: Vec<u64>,
+    /// How many index entries this call consumed. Pass it back as `after`.
+    pub next: u32,
+    /// `true` once the consumer's index is exhausted; `next == 0` means no index.
+    pub done: bool,
+}
+
 /// One page of the service catalogue, as returned by
 /// [`crate::KeyLeaseRegistry::get_services`].
 #[contracttype]

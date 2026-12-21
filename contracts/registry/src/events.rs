@@ -124,6 +124,19 @@ pub struct ServiceStatusChanged {
     pub is_active: bool,
 }
 
+/// Emitted when a provider permanently retires a service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceRetired {
+    /// Service that was retired.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that owns the service.
+    pub provider: Address,
+}
+
 /// Emitted when a provider updates the rate_per_call and/or endpoint_hash of a service.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
