@@ -475,6 +475,28 @@ pub struct PendingAdminTransfer {
     pub expires_at: u64,
 }
 
+/// A lease transfer that the current consumer has proposed and the recipient
+/// has not yet accepted.
+///
+/// Stored under `DataKey::PendingLeaseTransfer(lease_id)` in persistent storage.
+/// At most one proposal exists per lease; a new proposal replaces the previous
+/// one. The lease stays owned and usable by the current consumer until
+/// acceptance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingLeaseTransfer {
+    /// Lease that would change hands.
+    pub lease_id: u64,
+    /// Current consumer that proposed the transfer.
+    pub from: Address,
+    /// Proposed recipient that must call `accept_lease_transfer`.
+    pub new_consumer: Address,
+    /// Ledger timestamp at which the proposal was made.
+    pub proposed_at: u64,
+    /// Ledger timestamp from which the proposal can no longer be accepted.
+    pub expires_at: u64,
+}
+
 /// Open challenges, ordered by lease id.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]

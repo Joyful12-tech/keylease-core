@@ -457,7 +457,10 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `withdraw_early_cancel` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw a pending early-cancellation request. |
 | `reject_early_cancel` | `(provider: Address, lease_id: u64) -> Result<(), Error>` | Decline a pending early-cancellation request. |
 | `approve_early_cancel` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Approve an early cancellation and release the refund immediately. |
-| `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease to a new consumer, moving the access right and the refund path together. |
+| `transfer_lease` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<(), Error>` | Transfer a lease directly to a new consumer in one step, moving the access right and the refund path together. |
+| `propose_lease_transfer` | `(consumer: Address, lease_id: u64, new_consumer: Address) -> Result<u64, Error>` | Propose a two-step lease transfer and return the ledger timestamp at which the proposal expires. |
+| `cancel_lease_transfer` | `(consumer: Address, lease_id: u64) -> Result<(), Error>` | Withdraw the pending lease transfer for `lease_id`. |
+| `accept_lease_transfer` | `(new_consumer: Address, lease_id: u64) -> Result<(), Error>` | Accept a pending lease transfer and become the lease's consumer. |
 | `settle_lease` | `(provider: Address, lease_id: u64, verified_calls: u32) -> Result<(), Error>` | Propose a settlement and open the consumer challenge window. |
 | `settle_lease_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Settle a lease using a signed usage attestation. |
 | `settle_lease_threshold_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Settle a lease using an M-of-N threshold usage attestation. |
@@ -474,6 +477,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `get_protocol_fee` | `() -> (u32, Option<Address>)` | Return the configured protocol fee in basis points and its recipient. |
 | `get_pending_upgrade` | `() -> Option<PendingUpgrade>` | Pending upgrade waiting out its delay, if one has been proposed. |
 | `get_pending_admin` | `() -> Option<PendingAdminTransfer>` | The pending admin transfer, if any. |
+| `get_pending_lease_transfer` | `(lease_id: u64) -> Option<PendingLeaseTransfer>` | The pending lease transfer for `lease_id`, if any. |
 | `version` | `() -> String` | Version string embedded in the Wasm by `contractmeta!`. |
 | `schema_version` | `() -> Result<u32, Error>` | Storage schema the stored data conforms to. |
 | `code_schema_version` | `() -> u32` | Storage schema the running Wasm was built for (`SCHEMA_VERSION`). |
@@ -542,17 +546,30 @@ Point the registry at the SEP-41 token used for every deposit and payout.
 
 - **Caller / auth:** `admin`, and `admin` must match the stored admin.
 - **Trigger:** once at setup; again only to migrate the escrow asset.
+- **Preconditions:** `token` is not the registry's own address; a new token
+  answers a read-only SEP-41 `balance(registry)` probe.
 - **State:** sets `Token`; extends instance TTL.
 - **Events:** `escrow_token_set { admin, token }` — only when the token actually
   changes.
-- **Errors:** `NotInitialized`, `Unauthorized`.
+- **Errors:** `NotInitialized`, `Unauthorized`, `InvalidToken`,
+  `InvalidTokenInterface`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** the native Stellar Asset Contract (SAC) is the usual value. Changing
-  the token while leases are unsettled is a migration hazard — settle first.
+  the token while leases are unsettled is a migration hazard — settle first. The
+  registry's own address is rejected with `InvalidToken` before any storage
+  write, so escrow calls can never re-enter the registry through the token
+  interface. Before a new token is stored, `set_token` calls
+  `balance(registry)` as a read-only probe and rejects an address that does not
+  answer with `InvalidTokenInterface`; the failed probe writes nothing and emits
+  no event. The probe is only an interface check: it moves no tokens, proves
+  only that `balance(Address) -> i128` is exported and callable, and cannot
+  prove that `transfer` exists, behaves exactly, or stays compatible later.
+  Every deposit, payout and refund therefore still verifies exact balance deltas
+  at transfer time (`InvalidTokenBehavior`).
 - **Idempotent:** calling `set_token` with the token that is already configured
-  returns `Ok(())` and does nothing — no storage write, no TTL extension and no
-  event — so a repeated call cannot be mistaken for a migration. Auth and the
-  stored-admin check still run first, so an unauthorized caller receives
-  `Unauthorized` either way.
+  returns `Ok(())` and does nothing — no storage write, no TTL extension, no
+  probe and no event — so a repeated call cannot be mistaken for a migration.
+  Auth and the stored-admin check still run first, so an unauthorized caller
+  receives `Unauthorized` either way.
 
 ### `set_protocol_fee`
 
@@ -599,8 +616,11 @@ Queue a Wasm upgrade behind the mandatory `UPGRADE_DELAY_SECS` (24h) delay.
 - **State:** writes `PendingUpgrade { new_wasm_hash, execute_after }`; a new
   proposal replaces the old one and restarts the delay.
 - **Events:** `upgrade_proposed { schema_version, admin, new_wasm_hash, execute_after }`.
-- **Errors:** `NotInitialized`, `Unauthorized`, `Overflow`.
-- **Notes:** `execute_after` is a ledger timestamp. Consumers can read it with
+- **Errors:** `NotInitialized`, `Unauthorized`, `InvalidWasmHash`, `Overflow`.
+- **Notes:** an all-zero `new_wasm_hash` is rejected with `InvalidWasmHash`
+  before anything is stored or published, because it names no uploaded artifact
+  and would only fail after the 24-hour delay while blocking the pending slot.
+  `execute_after` is a ledger timestamp. Consumers can read it with
   `get_pending_upgrade` and exit before it is reached.
 
 ### `cancel_upgrade`
@@ -1265,6 +1285,79 @@ Check the service, expiry, settlement and shared quota on every request.
 The view returns `None` for an unusable lease and `LeaseNotFound` for an
 unknown id. See [Sharing access](integration.md#sharing-access).
 
+### `propose_lease_transfer`
+
+```rust
+pub fn propose_lease_transfer(
+    env: Env,
+    consumer: Address,
+    lease_id: u64,
+    new_consumer: Address,
+) -> Result<u64, Error>
+```
+
+Propose a two-step lease transfer and return the ledger timestamp at which the
+proposal expires (`now + LEASE_TRANSFER_WINDOW_SECS`, 7 days).
+
+- **Caller / auth:** the current `consumer` must authorize.
+- **Preconditions:** the lease exists, `lease.consumer == consumer`,
+  `!settled`, and `new_consumer != consumer`.
+- **Effects:** stores `PendingLeaseTransfer(lease_id) { lease_id, from,
+  new_consumer, proposed_at, expires_at }` and extends its TTL. Ownership does
+  **not** move: the lease stays owned and usable by the current consumer until
+  acceptance. A new proposal replaces any previous proposal for the lease and
+  restarts the window.
+- **Events:** `lease_transfer_proposed { lease_id, from, to, expires_at }`.
+- **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseNotTransferable`,
+  `InvalidConsumer`, `Overflow`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** only `new_consumer` can accept, before `expires_at`. Settlement or
+  early-cancellation approval clears the pending proposal; revocation marks the
+  lease settled and leaves the proposal inert (`accept_lease_transfer` returns
+  `LeaseNotTransferable`); a direct `transfer_lease` or `cancel_lease_transfer`
+  clears it.
+
+### `cancel_lease_transfer`
+
+```rust
+pub fn cancel_lease_transfer(env: Env, consumer: Address, lease_id: u64) -> Result<(), Error>
+```
+
+Withdraw the pending lease transfer for `lease_id`. The current consumer may
+cancel whether or not the proposal has expired; the lease itself is unchanged.
+
+- **Caller / auth:** the current `consumer` must authorize.
+- **Preconditions:** a transfer proposal is pending for the lease.
+- **Effects:** removes `PendingLeaseTransfer(lease_id)`.
+- **Events:** `lease_transfer_canceled { lease_id, from, to }`.
+- **Errors:** `LeaseNotFound`, `Unauthorized`, `NoPendingLeaseTransfer`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+
+### `accept_lease_transfer`
+
+```rust
+pub fn accept_lease_transfer(env: Env, new_consumer: Address, lease_id: u64) -> Result<(), Error>
+```
+
+Accept a pending lease transfer and become the lease's consumer.
+
+- **Caller / auth:** `new_consumer`, which must be the proposed recipient.
+- **Preconditions:** a proposal is pending, it names `new_consumer` and the
+  current consumer as proposer, the lease is unsettled, and `now < expires_at`.
+- **Effects:** sets `lease.consumer = new_consumer`, clears the pending
+  proposal, any pending early-cancellation request, and any usage delegate,
+  then extends the lease TTL by saving it.
+- **Events:** `lease_transfer_accepted { lease_id, from, to }` (and
+  `usage_delegate_changed` if a delegate was cleared).
+- **Errors:** `LeaseNotFound`, `NoPendingLeaseTransfer`, `Unauthorized`,
+  `LeaseNotTransferable`, `LeaseTransferExpired`, `SchemaMigrationRequired`,
+  `SchemaVersionUnsupported`.
+- **Notes:** an accepted proposal is consumed, so replaying it fails with
+  `NoPendingLeaseTransfer`. A wrong accepter gets `Unauthorized` and leaves the
+  proposal pending. At or after `expires_at` acceptance fails with
+  `LeaseTransferExpired`; the proposal stays visible until cancelled or
+  replaced.
+
 ### `transfer_lease`
 
 ```rust
@@ -1277,21 +1370,25 @@ pub fn transfer_lease(
 ```
 
 Hand an unsettled lease to another consumer, moving access and the refund path
-together.
+together in one step.
 
 - **Caller / auth:** the current `consumer` must authorize.
 - **Preconditions:** the lease exists, `lease.consumer == consumer`,
   `!settled`, and `new_consumer != consumer`.
 - **Effects:** sets `lease.consumer = new_consumer` and clears any pending
-  early-cancellation request. The provider check, the refund at settlement and
-  the revoke path all read that field, so ownership moves atomically.
+  early-cancellation request and pending transfer proposal. The provider check,
+  the refund at settlement and the revoke path all read that field, so
+  ownership moves atomically.
 - **Events:** `lease_transferred { lease_id, from, to }`.
 - **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseNotTransferable`,
   `InvalidConsumer`.
-- **Notes:** this is a direct assignment; the recipient does not accept or sign.
-  An expired but unsettled lease can be transferred, which moves the refund claim
-  even though access has lapsed. A lease proposed for settlement is already
-  `settled`, so it cannot be transferred during the challenge window.
+- **Notes:** this is a direct assignment and remains available as the immediate
+  alternative to `propose_lease_transfer` / `accept_lease_transfer`; the
+  recipient does not accept or sign, so a mistyped address permanently receives
+  the lease. Prefer the two-step flow. An expired but unsettled lease can be
+  transferred, which moves the refund claim even though access has lapsed. A
+  lease proposed for settlement is already `settled`, so it cannot be
+  transferred during the challenge window.
 
 ### `settle_lease`
 
@@ -1705,6 +1802,7 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | --- | --- | --- |
 | `get_admin` | `(env) -> Result<Address, Error>` | stored admin, else `NotInitialized` |
 | `get_pending_admin` | `(env) -> Option<PendingAdminTransfer>` | pending hand-over, including an expired one, else `None` |
+| `get_pending_lease_transfer` | `(env, lease_id: u64) -> Option<PendingLeaseTransfer>` | pending lease transfer, including an expired one, else `None` |
 | `get_token` | `(env) -> Result<Address, Error>` | escrow token, else `TokenNotSet` |
 | `get_protocol_fee` | `(env) -> (u32, Option<Address>)` | configured fee in basis points and its recipient; absent configuration reads `(0, None)` |
 | `get_protocol_constants` | `(env) -> ProtocolConstants` | all public timing, bound and fee constants compiled into the running Wasm |
@@ -1755,6 +1853,7 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | --- | --- | --- |
 | `get_admin` | `Admin` (instance) | no |
 | `get_pending_admin` | `PendingAdmin` (instance) | no |
+| `get_pending_lease_transfer` | `PendingLeaseTransfer(u64)` (persistent) | no |
 | `get_token` | `Token` (instance) | no |
 | `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
 | `get_protocol_constants` | none (compiled constants) | no |
@@ -1877,6 +1976,9 @@ because topics are positional and indexers filter on them.
 | `service_attestors_set` | `service_id` | `schema_version`, `provider`, `config` |
 | `lease_created` | `lease_id` | `schema_version`, `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call`, `reference_hash` |
 | `lease_transferred` | `lease_id` | `schema_version`, `from`, `to` |
+| `lease_transfer_proposed` | `lease_id` | `schema_version`, `from`, `to`, `expires_at` |
+| `lease_transfer_canceled` | `lease_id` | `schema_version`, `from`, `to` |
+| `lease_transfer_accepted` | `lease_id` | `schema_version`, `from`, `to` |
 | `lease_settlement_proposed` | `lease_id` | `schema_version`, `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
 | `lease_challenged` | `lease_id` | `schema_version`, `consumer`, `evidence_hash` |
 | `lease_challenge_cancelled` | `lease_id` | `schema_version`, `consumer` |
@@ -2044,6 +2146,14 @@ pub struct PendingAdminTransfer {
     pub expires_at: u64,
 }
 
+pub struct PendingLeaseTransfer {
+    pub lease_id: u64,
+    pub from: Address,
+    pub new_consumer: Address,
+    pub proposed_at: u64,
+    pub expires_at: u64,
+}
+
 pub struct AttestorSet {
     pub attestors: Vec<BytesN<32>>,
     pub threshold: u32,
@@ -2136,6 +2246,8 @@ pub enum DataKey {
     ServiceAttestorSet(u64),   // persistent: optional M-of-N threshold attestor set
     UsageDelegate(u64),        // persistent: presenter, lease TTL at grant
     Challenges(u32, u64),      // persistent: bitmap level and prefix, settlement TTL on write
+    ServiceLimits(u64),        // persistent: per-service lease limits
+    PendingLeaseTransfer(u64), // persistent: proposed two-step lease transfer
 }
 ```
 
@@ -2342,7 +2454,11 @@ table together.
 | 56 | `DuplicateServiceId` | A service batch contains a repeated id. |
 | 57 | `ServiceLimitExceeded` | Requested calls or duration exceeds the service's configured lease limits. |
 | 58 | `InvalidAttestorKey` | The single-key attestor public key is all zeroes, which cannot verify any Ed25519 signature and would block every attested settlement. |
-| 59 | `ServiceRetired` | The service was permanently retired and cannot be changed or leased. |
+| 59 | `InvalidWasmHash` | `propose_upgrade` was called with an all-zero Wasm hash, which names no uploaded artifact and could only fail after the upgrade delay. |
+| 60 | `InvalidToken` | The registry contract's own address cannot be configured as the escrow token. |
+| 61 | `InvalidTokenInterface` | The address passed to `set_token` did not answer the read-only SEP-41 `balance` probe. |
+| 62 | `NoPendingLeaseTransfer` | No lease transfer proposal is pending for the lease. |
+| 63 | `LeaseTransferExpired` | The pending lease transfer is past its `expires_at` and can no longer be accepted. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

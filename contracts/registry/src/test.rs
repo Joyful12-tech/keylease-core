@@ -17,7 +17,8 @@ use crate::events::{
     EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
-    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
+    LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
+    LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
     ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
     UpgradeProposed, EVENT_SCHEMA_VERSION,
@@ -34,9 +35,10 @@ use crate::types::{
 };
 use crate::{
     usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
-    PendingAdminTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS, ATTESTATION_MESSAGE_LEN,
-    CHALLENGE_WINDOW_SECS, MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS,
-    MAX_PAGE_SIZE, MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
+    PendingAdminTransfer, PendingLeaseTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
+    ATTESTATION_MESSAGE_LEN, CHALLENGE_WINDOW_SECS, LEASE_TRANSFER_WINDOW_SECS,
+    MAX_ATTESTOR_SET_SIZE, MAX_LEASE_DEPOSIT, MAX_LEASE_DURATION_SECS, MAX_PAGE_SIZE,
+    MAX_PROTOCOL_FEE_BPS, MAX_RATE_PER_CALL, SCHEMA_VERSION, UPGRADE_DELAY_SECS,
 };
 
 /// Per-call rate used across the tests.
@@ -452,6 +454,17 @@ fn registry_views_report_missing_configuration_until_set() {
     assert_eq!(registry.get_token(), token_id);
 }
 
+/// A test-only contract that is not a token: it exports no `balance` method,
+/// so the `set_token` SEP-41 probe must reject it.
+#[contract]
+pub struct NotAToken;
+
+#[contractimpl]
+impl NotAToken {
+    /// Dummy entry point so the contract is a valid Soroban contract.
+    pub fn ping(_env: Env) {}
+}
+
 /// Ready-to-use registry: initialized, token configured, consumer funded and
 /// one active service registered.
 ///
@@ -598,6 +611,66 @@ fn test_set_token_is_a_noop_when_unchanged() {
     let ttl_after = env.as_contract(&registry_id, || env.storage().instance().get_ttl());
     assert_eq!(ttl_after, ttl_before);
     assert_eq!(ctx.registry.get_token(), ctx.token.address);
+}
+
+#[test]
+fn test_set_token_rejects_registry_self_reference() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let registry_id = ctx.registry_id();
+    let token_before = ctx.registry.get_token();
+
+    assert_eq!(
+        ctx.registry.try_set_token(&ctx.admin, &registry_id),
+        Err(Ok(Error::InvalidToken))
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "rejected self-reference must not emit an event"
+    );
+    assert_eq!(ctx.registry.get_token(), token_before);
+}
+
+#[test]
+fn test_set_token_rejects_non_token_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&env, &registry_id);
+    registry.init(&admin);
+
+    let not_token = env.register(NotAToken, ());
+    assert_eq!(
+        registry.try_set_token(&admin, &not_token),
+        Err(Ok(Error::InvalidTokenInterface))
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "failed token probe must not emit an event"
+    );
+    assert_eq!(registry.try_get_token(), Err(Ok(Error::TokenNotSet)));
+}
+
+#[test]
+fn test_set_token_accepts_mock_token_and_sac() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let registry_id = env.register(KeyLeaseRegistry, ());
+    let registry = KeyLeaseRegistryClient::new(&env, &registry_id);
+    registry.init(&admin);
+
+    let mock_id = env.register(MockToken, ());
+    MockTokenClient::new(&env, &mock_id).init(&admin);
+    registry.set_token(&admin, &mock_id);
+    assert_eq!(registry.get_token(), mock_id);
+
+    let sac_id = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    registry.set_token(&admin, &sac_id);
+    assert_eq!(registry.get_token(), sac_id);
 }
 
 #[test]
@@ -4445,6 +4518,30 @@ fn test_propose_upgrade_records_hash_and_execution_ledger() {
 }
 
 #[test]
+fn test_propose_upgrade_rejects_all_zero_hash() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, _service_id) = setup_with_service(&env);
+    let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
+
+    assert_eq!(
+        ctx.registry.try_propose_upgrade(&ctx.admin, &zero_hash),
+        Err(Ok(Error::InvalidWasmHash))
+    );
+    assert!(
+        env.events().all().events().is_empty(),
+        "rejected zero hash must not emit an event"
+    );
+    assert!(ctx.registry.get_pending_upgrade().is_none());
+
+    // A real hash still occupies the pending slot after the rejection.
+    let nonzero_hash = BytesN::from_array(&env, &[1u8; 32]);
+    ctx.registry.propose_upgrade(&ctx.admin, &nonzero_hash);
+    let pending = ctx.registry.get_pending_upgrade().expect("pending upgrade");
+    assert_eq!(pending.new_wasm_hash, nonzero_hash);
+}
+
+#[test]
 fn test_execute_upgrade_before_delay_fails() {
     let env = Env::default();
     env.ledger().set_timestamp(1_000);
@@ -5041,7 +5138,7 @@ fn test_service_and_lease_events_are_versioned() {
 
     // The configuration setters are repeatable, so EscrowTokenSet and
     // ProtocolFeeSet are reachable without a second registry deployment.
-    let placeholder = Address::generate(&env);
+    let placeholder = env.register(MockToken, ());
     ctx.registry.set_token(&ctx.admin, &placeholder);
     assert_events_are_versioned(&env, &registry_id);
     ctx.registry.set_token(&ctx.admin, &ctx.token.address);
@@ -7226,6 +7323,325 @@ fn test_transfer_during_challenge_window_is_blocked() {
     );
 }
 
+#[test]
+fn test_propose_and_accept_lease_transfer_moves_ownership() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    let expires_at = ctx
+        .registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+    assert_eq!(expires_at, 1_000 + LEASE_TRANSFER_WINDOW_SECS);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseTransferProposed {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: ctx.consumer.clone(),
+            to: new_consumer.clone(),
+            expires_at,
+        },
+    );
+
+    // The proposal changes nothing: the current consumer still owns and can
+    // use the lease.
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+    assert_eq!(ctx.registry.remaining_calls(&lease_id), 10);
+    assert_eq!(
+        ctx.registry.get_pending_lease_transfer(&lease_id),
+        Some(PendingLeaseTransfer {
+            lease_id,
+            from: ctx.consumer.clone(),
+            new_consumer: new_consumer.clone(),
+            proposed_at: 1_000,
+            expires_at,
+        })
+    );
+
+    ctx.registry.accept_lease_transfer(&new_consumer, &lease_id);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseTransferAccepted {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: ctx.consumer.clone(),
+            to: new_consumer.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
+    assert_eq!(ctx.registry.get_pending_lease_transfer(&lease_id), None);
+
+    env.ledger().set_timestamp(4_600 + GRACE);
+    assert_eq!(
+        ctx.registry
+            .try_revoke_expired_lease(&ctx.consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    ctx.registry.revoke_expired_lease(&new_consumer, &lease_id);
+    assert_eq!(ctx.token.balance(&new_consumer), RATE * 10);
+}
+
+#[test]
+fn test_lease_transfer_proposal_only_recipient_can_accept() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+
+    assert_eq!(
+        ctx.registry.try_accept_lease_transfer(&attacker, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&ctx.consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+    assert!(ctx.registry.get_pending_lease_transfer(&lease_id).is_some());
+}
+
+#[test]
+fn test_lease_transfer_proposal_expires() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    let expires_at = ctx
+        .registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+    env.ledger().set_timestamp(expires_at);
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::LeaseTransferExpired))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+    assert!(ctx.registry.get_pending_lease_transfer(&lease_id).is_some());
+
+    ctx.registry.cancel_lease_transfer(&ctx.consumer, &lease_id);
+    assert_eq!(ctx.registry.get_pending_lease_transfer(&lease_id), None);
+}
+
+#[test]
+fn test_current_consumer_can_cancel_pending_lease_transfer() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+
+    assert_eq!(
+        ctx.registry.try_cancel_lease_transfer(&attacker, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_cancel_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    ctx.registry.cancel_lease_transfer(&ctx.consumer, &lease_id);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseTransferCanceled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            from: ctx.consumer.clone(),
+            to: new_consumer.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_pending_lease_transfer(&lease_id), None);
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_cancel_lease_transfer(&ctx.consumer, &lease_id),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, ctx.consumer);
+}
+
+#[test]
+fn test_new_lease_transfer_proposal_replaces_previous() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &first);
+    env.ledger().set_timestamp(2_000);
+    let expires_at = ctx
+        .registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &second);
+    assert_eq!(expires_at, 2_000 + LEASE_TRANSFER_WINDOW_SECS);
+    assert_eq!(
+        ctx.registry
+            .get_pending_lease_transfer(&lease_id)
+            .unwrap()
+            .new_consumer,
+        second
+    );
+
+    assert_eq!(
+        ctx.registry.try_accept_lease_transfer(&first, &lease_id),
+        Err(Ok(Error::Unauthorized))
+    );
+    ctx.registry.accept_lease_transfer(&second, &lease_id);
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, second);
+}
+
+#[test]
+fn test_accepted_lease_transfer_cannot_be_replayed() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let new_consumer = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &lease_id, &new_consumer);
+    ctx.registry.accept_lease_transfer(&new_consumer, &lease_id);
+
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&new_consumer, &lease_id),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).consumer, new_consumer);
+}
+
+#[test]
+fn test_settlement_and_revocation_clear_pending_lease_transfer() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let settled_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let revoked_lease = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &100);
+    let target = Address::generate(&env);
+
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &settled_lease, &target);
+    ctx.registry
+        .propose_lease_transfer(&ctx.consumer, &revoked_lease, &target);
+
+    // The lease is still the consumer's, so the provider can settle it; the
+    // pending transfer is cleared and can no longer be accepted.
+    env.ledger().set_timestamp(4_601);
+    ctx.registry.settle_lease(&ctx.provider, &settled_lease, &4);
+    assert_eq!(
+        ctx.registry.get_pending_lease_transfer(&settled_lease),
+        None
+    );
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&target, &settled_lease),
+        Err(Ok(Error::NoPendingLeaseTransfer))
+    );
+
+    // Revocation during a pending transfer leaves the proposal inert: the
+    // settled lease rejects acceptance with LeaseNotTransferable, and the
+    // consumer can still cancel the stale proposal.
+    env.ledger().set_timestamp(1_100 + GRACE);
+    ctx.registry
+        .revoke_expired_lease(&ctx.consumer, &revoked_lease);
+    assert!(ctx
+        .registry
+        .get_pending_lease_transfer(&revoked_lease)
+        .is_some());
+    assert_eq!(
+        ctx.registry
+            .try_accept_lease_transfer(&target, &revoked_lease),
+        Err(Ok(Error::LeaseNotTransferable))
+    );
+    assert_eq!(
+        ctx.registry.get_lease(&revoked_lease).consumer,
+        ctx.consumer
+    );
+    ctx.registry
+        .cancel_lease_transfer(&ctx.consumer, &revoked_lease);
+    assert_eq!(
+        ctx.registry.get_pending_lease_transfer(&revoked_lease),
+        None
+    );
+}
+
+#[test]
+fn test_lease_transfer_proposal_rejects_invalid_targets() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    let target = Address::generate(&env);
+
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&Address::generate(&env), &lease_id, &target),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &ctx.consumer),
+        Err(Ok(Error::InvalidConsumer))
+    );
+
+    ctx.registry.settle_lease(&ctx.provider, &lease_id, &10);
+    assert_eq!(
+        ctx.registry
+            .try_propose_lease_transfer(&ctx.consumer, &lease_id, &target),
+        Err(Ok(Error::LeaseNotTransferable))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Id allocation, counters, exact-balance escrow and error ABI
 // ---------------------------------------------------------------------------
@@ -7328,7 +7744,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 59] = [
+const ERROR_ABI: [(u32, Error); 63] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -7387,7 +7803,11 @@ const ERROR_ABI: [(u32, Error); 59] = [
     (56, Error::DuplicateServiceId),
     (57, Error::ServiceLimitExceeded),
     (58, Error::InvalidAttestorKey),
-    (59, Error::ServiceRetired),
+    (59, Error::InvalidWasmHash),
+    (60, Error::InvalidToken),
+    (61, Error::InvalidTokenInterface),
+    (62, Error::NoPendingLeaseTransfer),
+    (63, Error::LeaseTransferExpired),
 ];
 
 #[test]
@@ -8243,7 +8663,7 @@ fn test_admin_transfer_moves_every_admin_right() {
     let env = Env::default();
     let ctx = setup(&env);
     let new_admin = Address::generate(&env);
-    let other_token = Address::generate(&env);
+    let other_token = env.register(MockToken, ());
     let wasm = BytesN::from_array(&env, &[9u8; 32]);
 
     ctx.registry.propose_admin(&ctx.admin, &new_admin);

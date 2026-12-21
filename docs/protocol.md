@@ -266,18 +266,33 @@ inside its challenge window.
 
 ### Transferring a lease
 
-The current consumer may hand a lease to another address with
-`transfer_lease(consumer, lease_id, new_consumer)`. The transfer is an assignment
-— the recipient does not accept — and it moves both the access right and the
-refund path, because every path reads the single `Lease.consumer` field.
+The current consumer may hand a lease to another address in two steps:
+
+1. `propose_lease_transfer(consumer, lease_id, new_consumer)` records the
+   recipient and an expiry seven days ahead. The lease stays owned and usable
+   by the current consumer, and a new proposal replaces the old one.
+2. The named `new_consumer` calls `accept_lease_transfer(new_consumer, lease_id)`
+   before the expiry. Only the named recipient can accept; the current consumer
+   may instead call `cancel_lease_transfer(consumer, lease_id)` at any time.
+
+Acceptance moves both the access right and the refund path, because every path
+reads the single `Lease.consumer` field. Propose, cancel and accept emit
+`lease_transfer_proposed`, `lease_transfer_canceled` and
+`lease_transfer_accepted`. A wrong accepter fails with `Unauthorized`; an
+expired proposal fails with `LeaseTransferExpired`; a replayed acceptance fails
+with `NoPendingLeaseTransfer`. Settlement or early-cancellation approval clears
+the proposal, and revocation leaves it inert (`LeaseNotTransferable`).
+
+The direct `transfer_lease(consumer, lease_id, new_consumer)` entry point remains
+as an immediate alternative for a verified recipient. It does not require the
+recipient's acceptance, emits `lease_transferred { lease_id, from, to }`, and
+clears any pending proposal.
 
 - Only an unsettled, unrevoked lease can be transferred (`LeaseNotTransferable`).
 - Self-transfers are rejected (`InvalidConsumer`).
 - An expired but unsettled lease may be transferred: access has lapsed, but the
   refund claim still belongs to the consumer and can change hands until the
   provider settles or the consumer revokes.
-- A transfer emits `lease_transferred { lease_id, from, to }`, which indexers use
-  to keep an ownership projection current.
 - Providers must treat `lease.consumer` as mutable: a stale cache can keep
   admitting the previous owner, so re-read on an ownership mismatch.
 
