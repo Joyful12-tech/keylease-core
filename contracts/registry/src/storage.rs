@@ -647,6 +647,80 @@ pub fn get_service_limits(env: &Env, service_id: u64) -> ServiceLimits {
         })
 }
 
+/// Set or clear the per-consumer open-lease cap for a service. Passing `None`
+/// removes the entry and restores the uncapped default.
+pub fn set_service_open_lease_limit(env: &Env, service_id: u64, max_open_leases: Option<u32>) {
+    let key = DataKey::ServiceOpenLeaseLimit(service_id);
+    match max_open_leases {
+        Some(limit) => {
+            env.storage().persistent().set(&key, &limit);
+            let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+        }
+        None => env.storage().persistent().remove(&key),
+    }
+}
+
+/// Pure lookup for a service's per-consumer open-lease cap.
+pub fn get_service_open_lease_limit(env: &Env, service_id: u64) -> Option<u32> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ServiceOpenLeaseLimit(service_id))
+}
+
+/// Count the unsettled leases `consumer` currently holds for `service_id`.
+pub fn open_lease_count(env: &Env, service_id: u64, consumer: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ConsumerOpenLeases(service_id, consumer.clone()))
+        .unwrap_or(0)
+}
+
+/// Record one more unsettled lease for `consumer` on `service_id`.
+pub fn increment_open_leases(env: &Env, service_id: u64, consumer: &Address) -> Result<(), Error> {
+    let key = DataKey::ConsumerOpenLeases(service_id, consumer.clone());
+    let next = open_lease_count(env, service_id, consumer)
+        .checked_add(1)
+        .ok_or(Error::Overflow)?;
+    env.storage().persistent().set(&key, &next);
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+    Ok(())
+}
+
+/// Record that one unsettled lease for `consumer` on `service_id` has closed.
+pub fn decrement_open_leases(env: &Env, service_id: u64, consumer: &Address) {
+    let key = DataKey::ConsumerOpenLeases(service_id, consumer.clone());
+    let count = open_lease_count(env, service_id, consumer);
+    if count <= 1 {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &(count - 1));
+        let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+    }
+}
+
+/// Move an unsettled lease's open-lease slot from one consumer to another.
+pub fn move_open_lease(env: &Env, service_id: u64, from: &Address, to: &Address) {
+    decrement_open_leases(env, service_id, from);
+    // A transfer cannot overflow a u32 counter in practice; saturate rather
+    // than fail a transfer that is otherwise valid.
+    let key = DataKey::ConsumerOpenLeases(service_id, to.clone());
+    let next = open_lease_count(env, service_id, to).saturating_add(1);
+    env.storage().persistent().set(&key, &next);
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+}
+
 // ---------------------------------------------------------------------------
 // Optional attestor
 // ---------------------------------------------------------------------------

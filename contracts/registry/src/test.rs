@@ -20,8 +20,8 @@ use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
     LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
-    UpgradeProposed, EVENT_SCHEMA_VERSION,
+    ServiceOpenLeaseLimitSet, ServiceRateUpdated, ServiceRegistered, ServiceRetired,
+    ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, EVENT_SCHEMA_VERSION,
 };
 use crate::storage::{
     self, DataKey, LEDGER_BUMP_EXTEND, LEDGER_BUMP_THRESHOLD, LEGACY_SCHEMA_VERSION,
@@ -13144,4 +13144,342 @@ fn test_escrow_cap_validation_and_admin_only() {
     );
     ctx.registry.set_escrow_cap(&ctx.admin, &Some(RATE * 10));
     assert_eq!(ctx.registry.get_escrow_cap(), (Some(RATE * 10), RATE * 10));
+}
+
+// ---------------------------------------------------------------------------
+// #205 update_service endpoint-hash validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_update_service_rejects_all_zero_endpoint_hash() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let before = ctx.registry.get_service(&service_id);
+
+    assert_eq!(
+        ctx.registry.try_update_service(
+            &ctx.provider,
+            &service_id,
+            &(RATE * 2),
+            &BytesN::from_array(&env, &[0u8; 32]),
+        ),
+        Err(Ok(Error::InvalidEndpointHash))
+    );
+    assert_eq!(ctx.registry.get_service(&service_id), before);
+    assert!(env.events().all().events().is_empty());
+}
+
+#[test]
+fn test_update_service_accepts_a_single_nonzero_endpoint_hash_byte() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let mut raw = [0u8; 32];
+    raw[17] = 1;
+    let hash = BytesN::from_array(&env, &raw);
+
+    ctx.registry
+        .update_service(&ctx.provider, &service_id, &(RATE * 2), &hash);
+    let service = ctx.registry.get_service(&service_id);
+    assert_eq!(service.endpoint_hash, hash);
+    assert_eq!(service.rate_per_call, RATE * 2);
+}
+
+// ---------------------------------------------------------------------------
+// #216 pause/unpause idempotence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pause_and_unpause_noops_emit_no_second_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let impostor = Address::generate(&env);
+
+    ctx.registry.pause(&ctx.admin);
+    assert!(!env.events().all().events().is_empty());
+    assert!(ctx.registry.is_paused());
+
+    // A repeated pause succeeds without writing or emitting.
+    ctx.registry.pause(&ctx.admin);
+    assert!(env.events().all().events().is_empty());
+    assert!(ctx.registry.is_paused());
+
+    // Admin checks still run before the no-op return.
+    assert_eq!(
+        ctx.registry.try_pause(&impostor),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    ctx.registry.unpause(&ctx.admin);
+    assert!(!env.events().all().events().is_empty());
+    assert!(!ctx.registry.is_paused());
+
+    // A repeated unpause succeeds without writing or emitting.
+    ctx.registry.unpause(&ctx.admin);
+    assert!(env.events().all().events().is_empty());
+    assert!(!ctx.registry.is_paused());
+    assert_eq!(
+        ctx.registry.try_unpause(&impostor),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #212 attestation valid_until horizon
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_attestation_valid_until_horizon_boundary() {
+    let env = Env::default();
+    let (ctx, service_id, lease_id) = attested_lease(&env, &ATTESTOR_A);
+    let now = env.ledger().timestamp();
+    let calls = 4;
+
+    let too_far = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        calls,
+        now + MAX_ATTESTATION_VALIDITY_SECS + 1,
+    );
+    let before = settle_state(&ctx, lease_id);
+    assert_eq!(
+        ctx.registry
+            .try_settle_lease_attested(&ctx.provider, &lease_id, &calls, &too_far),
+        Err(Ok(Error::AttestationValidityTooLong))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(settle_state(&ctx, lease_id), before);
+
+    // Exactly at the horizon is accepted.
+    let at_boundary = signed_attestation(
+        &env,
+        &ctx.registry_id(),
+        &ATTESTOR_A,
+        lease_id,
+        service_id,
+        calls,
+        now + MAX_ATTESTATION_VALIDITY_SECS,
+    );
+    ctx.registry
+        .settle_lease_attested(&ctx.provider, &lease_id, &calls, &at_boundary);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+}
+
+#[test]
+fn test_threshold_attestation_valid_until_horizon_boundary() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let ctx = setup(&env);
+    let service_id = register_default_service(&env, &ctx);
+    let seeds = sorted_test_seeds();
+    let cfg = attestor_set_from_seeds(&env, &seeds[..3], 2);
+    ctx.registry
+        .set_service_attestors(&ctx.provider, &service_id, &Some(cfg.clone()));
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    env.ledger().set_timestamp(1_000 + 3_600);
+    let now = env.ledger().timestamp();
+
+    let mut sigs = Vec::new(&env);
+    sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_id,
+        service_id,
+        4,
+        now + MAX_ATTESTATION_VALIDITY_SECS + 1,
+    ));
+    sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[1],
+        lease_id,
+        service_id,
+        4,
+        now + MAX_ATTESTATION_VALIDITY_SECS + 1,
+    ));
+    let too_far = ThresholdUsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 4,
+        valid_until: now + MAX_ATTESTATION_VALIDITY_SECS + 1,
+        signatures: sigs,
+    };
+    assert_eq!(
+        ctx.registry
+            .try_settle_lease_threshold_attested(&ctx.provider, &lease_id, &4, &too_far,),
+        Err(Ok(Error::AttestationValidityTooLong))
+    );
+
+    let mut at_boundary_sigs = Vec::new(&env);
+    at_boundary_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[0],
+        lease_id,
+        service_id,
+        4,
+        now + MAX_ATTESTATION_VALIDITY_SECS,
+    ));
+    at_boundary_sigs.push_back(sign_usage_for_seed(
+        &env,
+        &ctx.registry_id(),
+        &seeds[1],
+        lease_id,
+        service_id,
+        4,
+        now + MAX_ATTESTATION_VALIDITY_SECS,
+    ));
+    let at_boundary = ThresholdUsageAttestation {
+        lease_id,
+        service_id,
+        verified_calls: 4,
+        valid_until: now + MAX_ATTESTATION_VALIDITY_SECS,
+        signatures: at_boundary_sigs,
+    };
+    ctx.registry
+        .settle_lease_threshold_attested(&ctx.provider, &lease_id, &4, &at_boundary);
+    assert!(ctx.registry.get_lease(&lease_id).settled);
+}
+
+// ---------------------------------------------------------------------------
+// #217 per-consumer open-lease cap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_open_lease_limit_defaults_set_clear_and_events() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let outsider = Address::generate(&env);
+
+    assert_eq!(ctx.registry.get_service_open_lease_limit(&service_id), None);
+    assert_eq!(
+        ctx.registry
+            .try_set_service_open_lease_limit(&outsider, &service_id, &Some(2)),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_set_service_open_lease_limit(&ctx.provider, &service_id, &Some(0)),
+        Err(Ok(Error::InvalidOpenLeaseLimit))
+    );
+
+    ctx.registry
+        .set_service_open_lease_limit(&ctx.provider, &service_id, &Some(2));
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceOpenLeaseLimitSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            max_open_leases: Some(2),
+        },
+    );
+    assert_eq!(
+        ctx.registry.get_service_open_lease_limit(&service_id),
+        Some(2)
+    );
+
+    ctx.registry
+        .set_service_open_lease_limit(&ctx.provider, &service_id, &None);
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &ServiceOpenLeaseLimitSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider: ctx.provider.clone(),
+            max_open_leases: None,
+        },
+    );
+    assert_eq!(ctx.registry.get_service_open_lease_limit(&service_id), None);
+}
+
+#[test]
+fn test_open_lease_limit_enforced_for_create_and_create_lease_for() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let delegate = Address::generate(&env);
+    ctx.registry
+        .set_service_open_lease_limit(&ctx.provider, &service_id, &Some(2));
+
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+    ctx.registry
+        .create_lease(&ctx.consumer, &service_id, &1, &3_600);
+
+    let balance_before = ctx.token.balance(&ctx.consumer);
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &1, &3_600),
+        Err(Ok(Error::OpenLeaseLimitExceeded))
+    );
+    assert_eq!(
+        ctx.registry
+            .try_create_lease_for(&delegate, &ctx.consumer, &service_id, &1, &3_600,),
+        Err(Ok(Error::OpenLeaseLimitExceeded))
+    );
+    assert_eq!(ctx.token.balance(&ctx.consumer), balance_before);
+    assert!(env.events().all().events().is_empty());
+
+    // Another consumer is unaffected by this consumer's limit.
+    let other = Address::generate(&env);
+    ctx.token.mint(&other, &(RATE * 10));
+    ctx.registry.create_lease(&other, &service_id, &1, &3_600);
+}
+
+#[test]
+fn test_open_lease_limit_slot_freed_by_settle_cancel_revoke_and_resolve() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    ctx.registry
+        .set_service_open_lease_limit(&ctx.provider, &service_id, &Some(1));
+
+    // Settling frees a slot.
+    let settled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &100);
+    assert_eq!(
+        ctx.registry
+            .try_create_lease(&ctx.consumer, &service_id, &1, &100),
+        Err(Ok(Error::OpenLeaseLimitExceeded))
+    );
+    ctx.registry.settle_lease(&ctx.provider, &settled, &1);
+    let next = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &100);
+
+    // Approving an early cancellation frees a slot.
+    ctx.registry.request_early_cancel(&ctx.consumer, &next);
+    ctx.registry.approve_early_cancel(&ctx.provider, &next, &0);
+    let cancelled = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &100);
+
+    // Revoking an expired lease frees a slot.
+    env.ledger().set_timestamp(1_100 + GRACE + 1);
+    ctx.registry.revoke_expired_lease(&ctx.consumer, &cancelled);
+    let resolved = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &100);
+
+    // Challenging and resolving a settlement frees a slot.
+    ctx.registry.settle_lease(&ctx.provider, &resolved, &1);
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &resolved, &endpoint_hash(&env));
+    ctx.registry
+        .resolve_challenge(&ctx.admin, &resolved, &false);
+    let _after = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &1, &100);
 }
