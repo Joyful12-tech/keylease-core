@@ -220,6 +220,23 @@ pub struct ServiceLimitsSet {
     pub max_duration_secs: u64,
 }
 
+/// Emitted when a provider sets or clears the per-consumer open-lease cap for
+/// a service.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceOpenLeaseLimitSet {
+    /// Service whose cap changed.
+    #[topic]
+    pub service_id: u64,
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Provider that owns the service.
+    pub provider: Address,
+    /// Maximum number of simultaneously unsettled leases a consumer may hold,
+    /// or `None` when the cap is cleared.
+    pub max_open_leases: Option<u32>,
+}
+
 /// Emitted when a consumer escrows a deposit and a lease is minted.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

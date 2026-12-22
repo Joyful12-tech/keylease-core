@@ -511,6 +511,8 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `bump_services` | `(service_ids: Vec<u64>) -> Result<(), Error>` | Extend the storage entries of 1 to 20 distinct registered services atomically. |
 | `set_service_limits` | `(provider: Address, service_id: u64, max_calls: u32, max_duration_secs: u64) -> Result<(), Error>` | Configure or clear per-service maximum calls and duration for new leases. |
 | `get_service_limits` | `(service_id: u64) -> Result<ServiceLimits, Error>` | Read a service's configured lease limits (zeros mean unset / protocol default). |
+| `set_service_open_lease_limit` | `(provider: Address, service_id: u64, max_open_leases: Option<u32>) -> Result<(), Error>` | Set or clear the per-consumer cap on simultaneously unsettled leases for a service. |
+| `get_service_open_lease_limit` | `(service_id: u64) -> Result<Option<u32>, Error>` | Read a service's per-consumer open-lease cap (`None` means no cap). |
 | `approve_early_cancel_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Approve an early cancellation with a signed usage attestation. |
 | `approve_early_cancel_threshold` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Approve an early cancellation with an M-of-N threshold usage attestation. |
 | `set_escrow_cap` | `(admin: Address, cap: Option<i128>) -> Result<(), Error>` | Set or clear the cap on the total value held in escrow. |
@@ -942,13 +944,14 @@ pub fn update_service(
 Update `rate_per_call` and `endpoint_hash` for an existing service.
 
 - **Caller / auth:** `provider`, and it must own the service.
-- **Preconditions:** `0 < rate_per_call ≤ MAX_RATE_PER_CALL`, schema matches.
+- **Preconditions:** `0 < rate_per_call ≤ MAX_RATE_PER_CALL`, `endpoint_hash` is
+  not all zero, schema matches.
 - **State:** updates `Service(service_id)` and extends its TTL via
   `save_service`.
 - **Events:** `service_rate_updated { schema_version, service_id, provider,
   rate_per_call, endpoint_hash }`.
 - **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`, `InvalidRate`, `RateTooHigh`,
-  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+  `InvalidEndpointHash`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** existing leases keep their original `rate_per_call` and
   `locked_deposit`; only new leases use the updated rate.
 
@@ -1055,6 +1058,47 @@ pub fn get_service_limits(env: Env, service_id: u64) -> Result<ServiceLimits, Er
 ```
 
 Read a service's configured lease limits (zeros mean unset / protocol default).
+
+- **Caller / auth:** anyone (pure read).
+- **Errors:** `ServiceNotFound`.
+
+### `set_service_open_lease_limit`
+
+```rust
+pub fn set_service_open_lease_limit(
+    env: Env,
+    provider: Address,
+    service_id: u64,
+    max_open_leases: Option<u32>,
+) -> Result<(), Error>
+```
+
+Set or clear the per-consumer cap on simultaneously unsettled leases for a
+service.
+
+- **Caller / auth:** `provider` (must own `service_id`).
+- **Preconditions:** schema matches; `Some(0)` is rejected with
+  `InvalidOpenLeaseLimit`; pass `None` to clear the cap.
+- **State:** writes or removes
+  `DataKey::ServiceOpenLeaseLimit(service_id)`, stored separately from
+  `Service`.
+- **Events:** `service_open_lease_limit_set { service_id, provider,
+  max_open_leases }`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `ServiceRetired`,
+  `InvalidOpenLeaseLimit`, `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+- **Notes:** the cap counts unsettled leases per `(service_id, consumer)`.
+  Settling, revoking, cancelling or resolving a lease frees a slot.
+  `create_lease` and `create_lease_for` reject a new lease with
+  `OpenLeaseLimitExceeded` once the consumer holds the limit. The default when
+  unset is no cap, so existing deployments are unchanged.
+
+### `get_service_open_lease_limit`
+
+```rust
+pub fn get_service_open_lease_limit(env: Env, service_id: u64) -> Result<Option<u32>, Error>
+```
+
+Read a service's per-consumer open-lease cap (`None` means no cap).
 
 - **Caller / auth:** anyone (pure read).
 - **Errors:** `ServiceNotFound`.
@@ -1278,6 +1322,7 @@ pub fn approve_early_cancel_attested(
 
 Approve an early cancellation on a single-attestor service. The attestation is
 checked exactly as in `settle_lease_attested` (`AttestationStale`,
+`AttestationValidityTooLong`,
 `AttestationMismatch`, `AttestorNotConfigured`, `AttestationRequired` when the
 service uses a threshold set, host signature failure) before any state change;
 every rule of `approve_early_cancel` then applies.
@@ -1525,16 +1570,17 @@ Propose a settlement using an Ed25519 usage attestation signed by the service's
 configured attestor.
 
 - **Caller / auth:** `provider`, and it must own the lease's service.
-- **Preconditions:** schema matches; `attestation.valid_until >= now`;
-  `attestation` names `lease_id`, `service_id` and `verified_calls`;
+- **Preconditions:** schema matches; `now <= attestation.valid_until <= now +
+  MAX_ATTESTATION_VALIDITY_SECS`; `attestation` names `lease_id`, `service_id`
+  and `verified_calls`;
   `ServiceAttestor(service_id)` is configured; `ed25519_verify` succeeds over
   `usage_attestation_message`; and all `settle_lease` preconditions hold.
 - **Effects:** identical to `settle_lease` — writes `Settlement(lease_id)` and
   opens the 24-hour challenge window without moving funds yet.
 - **Events:** `lease_settlement_proposed { schema_version, lease_id, provider,
   verified_calls, payout, refund, challengeable_until }`.
-- **Errors:** `LeaseNotFound`, `AttestationStale`, `AttestationMismatch`,
-  `AttestorNotConfigured`, `LeaseAlreadySettled`, `InvalidCalls`, `Unauthorized`,
+- **Errors:** `LeaseNotFound`, `AttestationStale`, `AttestationValidityTooLong`,
+  `AttestationMismatch`, `AttestorNotConfigured`, `LeaseAlreadySettled`, `InvalidCalls`, `Unauthorized`,
   `LeaseNotSettleable`, `Overflow`, `FeeTooHigh`, `FeeRecipientNotSet`,
   `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** an invalid Ed25519 signature aborts inside the Soroban host crypto
@@ -1556,8 +1602,9 @@ Propose a settlement using at least `M` distinct valid Ed25519 signatures from
 the service's registered `AttestorSet`.
 
 - **Caller / auth:** `provider`, and it must own the lease's service.
-- **Preconditions:** `now <= attestation.valid_until`, `attestation` matches
-  `lease_id`, `service_id`, and `verified_calls`, the service has an
+- **Preconditions:** `now <= attestation.valid_until <= now +
+  MAX_ATTESTATION_VALIDITY_SECS`, `attestation` matches `lease_id`,
+  `service_id`, and `verified_calls`, the service has an
   `AttestorSet`, at least `threshold` distinct signatures from `attestors` are
   present in strictly ascending lexicographical order by `signer`, and every
   Ed25519 signature verifies over `usage_attestation_message`.
@@ -1565,8 +1612,8 @@ the service's registered `AttestorSet`.
   as `settle_lease`.
 - **Events:** `lease_settlement_proposed { lease_id, provider, verified_calls,
   payout, refund, challengeable_until }`.
-- **Errors:** `AttestationStale`, `AttestationMismatch`,
-  `AttestorNotConfigured`, `InsufficientAttestations`,
+- **Errors:** `AttestationStale`, `AttestationValidityTooLong`,
+  `AttestationMismatch`, `AttestorNotConfigured`, `InsufficientAttestations`,
   `DuplicateAttestorSignature`, `UnknownAttestor`, `InvalidAttestorOrder`,
   `InvalidAttestorConfig`, plus the `settle_lease` settlement errors.
 
@@ -2079,6 +2126,7 @@ because topics are positional and indexers filter on them.
 | `emergency_unpaused` | — | `schema_version`, `admin` |
 | `usage_delegate_changed` | `lease_id` | `schema_version`, `consumer`, `delegate` |
 | `service_limits_set` | `service_id` | `schema_version`, `provider`, `max_calls`, `max_duration_secs` |
+| `service_open_lease_limit_set` | `service_id` | `schema_version`, `provider`, `max_open_leases` |
 <!-- END ABI_EVENTS -->
 
 Additional lifecycle events emitted by `contracts/registry/src/events.rs` (not yet
@@ -2531,7 +2579,7 @@ table together.
 | 40 | `NoPendingAdminTransfer` | No admin transfer is pending, so there is nothing to accept or cancel. |
 | 41 | `AdminTransferExpired` | The pending admin transfer is past its `expires_at` and can no longer be accepted. |
 | 42 | `InvalidAdmin` | The proposed admin is the current admin; a transfer must change hands. |
-| 43 | `InvalidEndpointHash` | `register_service` was called with an all-zero `endpoint_hash`, which commits to nothing and is treated as a placeholder. |
+| 43 | `InvalidEndpointHash` | `register_service` or `update_service` was called with an all-zero `endpoint_hash`, which commits to nothing and is treated as a placeholder. |
 | 44 | `ContractPaused` | The contract is currently paused by admin emergency action. |
 | 45 | `InvalidTokenBehavior` | A token transfer did not debit and credit the requested amount exactly. |
 | 46 | `FeeTooHigh` | The configured protocol fee exceeds `MAX_PROTOCOL_FEE_BPS`. |
@@ -2555,6 +2603,9 @@ table together.
 | 64 | `ServiceRetired` | The provider retired the service, so it can no longer be used for new leases. |
 | 65 | `EscrowCapExceeded` | Creating the lease would push the total escrowed value above the admin-configured cap set with `set_escrow_cap`. |
 | 66 | `InvalidEscrowCap` | `set_escrow_cap` was given a non-positive cap, or one below the value already locked in escrow. |
+| 67 | `AttestationValidityTooLong` | The attestation's `valid_until` is more than `MAX_ATTESTATION_VALIDITY_SECS` ahead of ledger time. |
+| 68 | `OpenLeaseLimitExceeded` | The consumer already holds the service's configured maximum number of unsettled leases. |
+| 69 | `InvalidOpenLeaseLimit` | `set_service_open_lease_limit` was given `Some(0)`; pass `None` to clear the cap or a positive limit. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

@@ -105,10 +105,10 @@ pub enum Error {
     AdminTransferExpired = 41,
     /// The proposed admin is the current admin; a transfer must change hands.
     InvalidAdmin = 42,
-    /// `register_service` was called with an all-zero `endpoint_hash`, which
-    /// commits to nothing and is treated as a placeholder. Appended after the
-    /// schema-versioning and admin-transfer codes so every number already
-    /// published keeps its meaning.
+    /// `register_service` or `update_service` was called with an all-zero
+    /// `endpoint_hash`, which commits to nothing and is treated as a placeholder.
+    /// Appended after the schema-versioning and admin-transfer codes so every
+    /// number already published keeps its meaning.
     InvalidEndpointHash = 43,
     /// The contract is currently paused by admin emergency action. New
     /// service registrations and lease creations are refused; settlements and
@@ -167,4 +167,13 @@ pub enum Error {
     /// `set_escrow_cap` was given a non-positive cap, or one below the value
     /// already locked in escrow.
     InvalidEscrowCap = 66,
+    /// The attestation's `valid_until` is further ahead of ledger time than
+    /// `MAX_ATTESTATION_VALIDITY_SECS` allows.
+    AttestationValidityTooLong = 67,
+    /// The consumer already holds the service's configured maximum number of
+    /// unsettled leases.
+    OpenLeaseLimitExceeded = 68,
+    /// `set_service_open_lease_limit` was given `Some(0)`; pass `None` to clear
+    /// the cap or a positive limit to set it.
+    InvalidOpenLeaseLimit = 69,
 }

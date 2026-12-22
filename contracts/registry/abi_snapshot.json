@@ -22,7 +22,7 @@
   },
   {
     "function_v0": {
-      "doc": "Trigger an emergency pause. Admin only.\\n\\nBlocks new service registrations and lease creations (including the\\ndelegated `create_lease_for` path). It deliberately does **not** block\\n[`KeyLeaseRegistry::settle_lease`] or\\n[`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay\\nreleasable during an incident.",
+      "doc": "Trigger an emergency pause. Admin only.\\n\\nBlocks new service registrations and lease creations (including the\\ndelegated `create_lease_for` path). It deliberately does **not** block\\n[`KeyLeaseRegistry::settle_lease`] or\\n[`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay\\nreleasable during an incident.\\n\\nIdempotent: calling `pause` on an already-paused registry returns\\n`Ok(())` without writing storage or emitting a second event.",
       "name": "pause",
       "inputs": [
         {
@@ -43,7 +43,7 @@
   },
   {
     "function_v0": {
-      "doc": "Resume normal operations after an emergency pause. Admin only.",
+      "doc": "Resume normal operations after an emergency pause. Admin only.\\n\\nIdempotent: calling `unpause` on an unpaused registry returns `Ok(())`\\nwithout writing storage or emitting a second event.",
       "name": "unpause",
       "inputs": [
         {
@@ -378,7 +378,7 @@
   },
   {
     "function_v0": {
-      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.",
+      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.\\nAn all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,\\nmatching the registration path; the check runs before any write or event.",
       "name": "update_service",
       "inputs": [
         {
@@ -2120,6 +2120,66 @@
   },
   {
     "function_v0": {
+      "doc": "Set or clear the per-consumer cap on simultaneously unsettled leases for\\na service. Only the owning provider may call this. `None` clears the cap\\nand restores the default of no limit; `Some(limit)` must be positive.\\n\\nThe cap counts leases that are not yet settled or revoked. Settling,\\nrevoking, cancelling or resolving a lease frees a slot. Enforcement\\nhappens in [`KeyLeaseRegistry::create_lease`] and\\n[`KeyLeaseRegistry::create_lease_for`], returning\\n[`Error::OpenLeaseLimitExceeded`] once the consumer holds the limit.",
+      "name": "set_service_open_lease_limit",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "max_open_leases",
+          "type_": {
+            "option": {
+              "value_type": "u32"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Read a service's per-consumer open-lease cap (`None` means no cap).",
+      "name": "get_service_open_lease_limit",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "option": {
+                "value_type": "u32"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Approve an early cancellation with a signed usage attestation. Requires\\nprovider auth.\\n\\nThe attestation is checked exactly as in\\n[`KeyLeaseRegistry::settle_lease_attested`] before any state change or\\ntoken transfer; every rule of\\n[`KeyLeaseRegistry::approve_early_cancel`] then applies.",
       "name": "approve_early_cancel_attested",
       "inputs": [
@@ -3813,6 +3873,47 @@
     }
   },
   {
+    "event_v0": {
+      "doc": "Emitted when a provider sets or clears the per-consumer open-lease cap for\\na service.",
+      "lib": "",
+      "name": "ServiceOpenLeaseLimitSet",
+      "prefix_topics": [
+        "service_open_lease_limit_set"
+      ],
+      "params": [
+        {
+          "doc": "Service whose cap changed.",
+          "name": "service_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Provider that owns the service.",
+          "name": "provider",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Maximum number of simultaneously unsettled leases a consumer may hold,\\nor `None` when the cap is cleared.",
+          "name": "max_open_leases",
+          "type_": {
+            "option": {
+              "value_type": "u32"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
     "udt_error_enum_v0": {
       "doc": "Contract-level error codes returned by [`crate::KeyLeaseRegistry`].\\n * Codes are stable and start at 1 (`0` is reserved by the host for success).\\n * New codes must be appended; codes are part of the ABI.\\n * The full mapping is pinned by `ERROR_ABI` in `test.rs`; extend it on append.",
       "lib": "",
@@ -4029,7 +4130,7 @@
           "value": 42
         },
         {
-          "doc": "`register_service` was called with an all-zero `endpoint_hash`, which\\ncommits to nothing and is treated as a placeholder. Appended after the\\nschema-versioning and admin-transfer codes so every number already\\npublished keeps its meaning.",
+          "doc": "`register_service` or `update_service` was called with an all-zero\\n`endpoint_hash`, which commits to nothing and is treated as a placeholder.\\nAppended after the schema-versioning and admin-transfer codes so every\\nnumber already published keeps its meaning.",
           "name": "InvalidEndpointHash",
           "value": 43
         },
@@ -4147,6 +4248,21 @@
           "doc": "`set_escrow_cap` was given a non-positive cap, or one below the value\\nalready locked in escrow.",
           "name": "InvalidEscrowCap",
           "value": 66
+        },
+        {
+          "doc": "The attestation's `valid_until` is further ahead of ledger time than\\n`MAX_ATTESTATION_VALIDITY_SECS` allows.",
+          "name": "AttestationValidityTooLong",
+          "value": 67
+        },
+        {
+          "doc": "The consumer already holds the service's configured maximum number of\\nunsettled leases.",
+          "name": "OpenLeaseLimitExceeded",
+          "value": 68
+        },
+        {
+          "doc": "`set_service_open_lease_limit` was given `Some(0)`; pass `None` to clear\\nthe cap or a positive limit to set it.",
+          "name": "InvalidOpenLeaseLimit",
+          "value": 69
         }
       ]
     }

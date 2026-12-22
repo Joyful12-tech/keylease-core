@@ -116,8 +116,9 @@ pub use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
     LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeSet,
     RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
-    UpgradeProposed, UsageDelegateChanged, EVENT_SCHEMA_VERSION,
+    ServiceOpenLeaseLimitSet, ServiceRateUpdated, ServiceRegistered, ServiceRetired,
+    ServiceStatusChanged, UpgradeCancelled, UpgradeProposed, UsageDelegateChanged,
+    EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
@@ -243,6 +244,12 @@ pub const MAX_BUMP_BATCH: u32 = 20;
 /// refund) plus its settlement and service-stats writes, so the bound is
 /// tighter than the TTL-bump batch.
 pub const MAX_FINALIZE_BATCH: u32 = 5;
+
+/// Maximum number of seconds an attestation's `valid_until` may be ahead of
+/// ledger time. Attestations committing to a validity further into the future
+/// are rejected with [`Error::AttestationValidityTooLong`], so a leaked attestor
+/// key cannot sign a usage attestation that stays usable indefinitely.
+pub const MAX_ATTESTATION_VALIDITY_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Maximum number of Ed25519 public keys permitted in a threshold
 /// [`AttestorSet`], bounding on-chain validation and signature verification.
@@ -379,9 +386,15 @@ impl KeyLeaseRegistry {
     /// [`KeyLeaseRegistry::settle_lease`] or
     /// [`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay
     /// releasable during an incident.
+    ///
+    /// Idempotent: calling `pause` on an already-paused registry returns
+    /// `Ok(())` without writing storage or emitting a second event.
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
+        if storage::is_paused(&env) {
+            return Ok(());
+        }
         storage::set_paused(&env, true);
         storage::extend_instance_ttl(&env);
         EmergencyPaused {
@@ -393,9 +406,15 @@ impl KeyLeaseRegistry {
     }
 
     /// Resume normal operations after an emergency pause. Admin only.
+    ///
+    /// Idempotent: calling `unpause` on an unpaused registry returns `Ok(())`
+    /// without writing storage or emitting a second event.
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
         admin.require_auth();
         require_admin(&env, &admin)?;
+        if !storage::is_paused(&env) {
+            return Ok(());
+        }
         storage::set_paused(&env, false);
         storage::extend_instance_ttl(&env);
         EmergencyUnpaused {
@@ -964,6 +983,8 @@ impl KeyLeaseRegistry {
     /// Non-positive `rate_per_call` values are rejected with `Error::InvalidRate`.
     /// Values above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,
     /// so an update cannot publish a price the listing path would have refused.
+    /// An all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,
+    /// matching the registration path; the check runs before any write or event.
     pub fn update_service(
         env: Env,
         provider: Address,
@@ -986,6 +1007,9 @@ impl KeyLeaseRegistry {
         }
         if rate_per_call > MAX_RATE_PER_CALL {
             return Err(Error::RateTooHigh);
+        }
+        if endpoint_hash.to_array() == [0u8; 32] {
+            return Err(Error::InvalidEndpointHash);
         }
         service.rate_per_call = rate_per_call;
         service.endpoint_hash = endpoint_hash.clone();
@@ -1152,6 +1176,52 @@ impl KeyLeaseRegistry {
     pub fn get_service_limits(env: Env, service_id: u64) -> Result<ServiceLimits, Error> {
         let _ = storage::get_service(&env, service_id)?;
         Ok(storage::get_service_limits(&env, service_id))
+    }
+
+    /// Set or clear the per-consumer cap on simultaneously unsettled leases for
+    /// a service. Only the owning provider may call this. `None` clears the cap
+    /// and restores the default of no limit; `Some(limit)` must be positive.
+    ///
+    /// The cap counts leases that are not yet settled or revoked. Settling,
+    /// revoking, cancelling or resolving a lease frees a slot. Enforcement
+    /// happens in [`KeyLeaseRegistry::create_lease`] and
+    /// [`KeyLeaseRegistry::create_lease_for`], returning
+    /// [`Error::OpenLeaseLimitExceeded`] once the consumer holds the limit.
+    pub fn set_service_open_lease_limit(
+        env: Env,
+        provider: Address,
+        service_id: u64,
+        max_open_leases: Option<u32>,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let service = storage::get_service(&env, service_id)?;
+        if service.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if storage::is_service_retired(&env, service_id) {
+            return Err(Error::ServiceRetired);
+        }
+        if matches!(max_open_leases, Some(0)) {
+            return Err(Error::InvalidOpenLeaseLimit);
+        }
+
+        storage::set_service_open_lease_limit(&env, service_id, max_open_leases);
+        ServiceOpenLeaseLimitSet {
+            service_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            provider,
+            max_open_leases,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read a service's per-consumer open-lease cap (`None` means no cap).
+    pub fn get_service_open_lease_limit(env: Env, service_id: u64) -> Result<Option<u32>, Error> {
+        let _ = storage::get_service(&env, service_id)?;
+        Ok(storage::get_service_open_lease_limit(&env, service_id))
     }
 
     /// Lock a deposit and mint a time-bound lease.
@@ -1517,6 +1587,7 @@ impl KeyLeaseRegistry {
         lease.used_calls = verified_calls;
         lease.settled = true;
         storage::save_lease(&env, &lease);
+        storage::decrement_open_leases(&env, lease.service_id, &lease.consumer);
         storage::remove_cancel_request(&env, lease.lease_id);
         storage::remove_pending_lease_transfer(&env, lease.lease_id);
         // An approved cancellation pays the provider for served calls, so it is
@@ -1736,6 +1807,7 @@ impl KeyLeaseRegistry {
         let previous = lease.consumer.clone();
         lease.consumer = new_consumer.clone();
         storage::save_lease(&env, &lease);
+        storage::move_open_lease(&env, lease.service_id, &previous, &new_consumer);
         storage::remove_cancel_request(&env, lease.lease_id);
         storage::remove_pending_lease_transfer(&env, lease_id);
 
@@ -1795,6 +1867,7 @@ impl KeyLeaseRegistry {
         let previous = lease.consumer.clone();
         lease.consumer = new_consumer.clone();
         storage::save_lease(&env, &lease);
+        storage::move_open_lease(&env, lease.service_id, &previous, &new_consumer);
         storage::remove_cancel_request(&env, lease.lease_id);
         storage::remove_pending_lease_transfer(&env, lease_id);
 
@@ -1936,6 +2009,7 @@ impl KeyLeaseRegistry {
         lease.used_calls = verified_calls;
         lease.settled = true;
         storage::save_lease(&env, &lease);
+        storage::decrement_open_leases(&env, lease.service_id, &lease.consumer);
         // A pending early-cancellation request and pending transfer are moot
         // once the lease settles.
         storage::remove_cancel_request(&env, lease.lease_id);
@@ -2982,6 +3056,11 @@ fn mint_lease(
         return Err(Error::ServiceInactive);
     }
     check_service_limits(env, service_id, requested_calls, duration_secs)?;
+    if let Some(max_open) = storage::get_service_open_lease_limit(env, service_id) {
+        if storage::open_lease_count(env, service_id, consumer) >= max_open {
+            return Err(Error::OpenLeaseLimitExceeded);
+        }
+    }
 
     // Escrow math is checked: an overflowing deposit must never be
     // silently truncated into a cheaper lease.
@@ -3032,6 +3111,7 @@ fn mint_lease(
     // checks-effects-interactions: the lease exists before the token is
     // called, and the whole transaction reverts if the transfer does.
     storage::save_lease(env, &lease);
+    storage::increment_open_leases(env, service_id, consumer)?;
     storage::set_total_locked(env, new_total);
     storage::extend_instance_ttl(env);
     // `get_service` above is a pure read, so an actively-leased service is
@@ -3071,9 +3151,13 @@ fn verify_attestation(
     verified_calls: u32,
     attestation: &UsageAttestation,
 ) -> Result<(), Error> {
-    // Check that the attestation is not stale.
-    if env.ledger().timestamp() > attestation.valid_until {
+    // Check that the attestation is not stale and not valid too far ahead.
+    let now = env.ledger().timestamp();
+    if now > attestation.valid_until {
         return Err(Error::AttestationStale);
+    }
+    if attestation.valid_until > now.saturating_add(MAX_ATTESTATION_VALIDITY_SECS) {
+        return Err(Error::AttestationValidityTooLong);
     }
 
     // Check that the attestation names the correct lease and service.
@@ -3166,8 +3250,12 @@ fn verify_threshold_attestation(
     verified_calls: u32,
     attestation: &ThresholdUsageAttestation,
 ) -> Result<(), Error> {
-    if env.ledger().timestamp() > attestation.valid_until {
+    let now = env.ledger().timestamp();
+    if now > attestation.valid_until {
         return Err(Error::AttestationStale);
+    }
+    if attestation.valid_until > now.saturating_add(MAX_ATTESTATION_VALIDITY_SECS) {
+        return Err(Error::AttestationValidityTooLong);
     }
     if attestation.lease_id != lease.lease_id {
         return Err(Error::AttestationMismatch);
@@ -3341,6 +3429,7 @@ fn revoke_batch(env: &Env, consumer: Address, ids: soroban_sdk::Vec<u64>) -> Res
     for mut lease in leases.iter() {
         lease.settled = true;
         storage::save_lease(env, &lease);
+        storage::decrement_open_leases(env, lease.service_id, &lease.consumer);
         storage::mark_lease_revoked(env, &lease);
         storage::remove_cancel_request(env, lease.lease_id);
         // A pending lease transfer is not removed here: the batch footprint

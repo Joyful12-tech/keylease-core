@@ -33,6 +33,10 @@ pub struct ServiceLimits {
     pub max_duration_secs: u64,
 }
 
+// Per-consumer open-lease caps are stored separately, under
+// `DataKey::ServiceOpenLeaseLimit(service_id)`, so the stored `Service` shape
+// is preserved. `None` (absent key) means no cap.
+
 /// A funded, time-bound authorization for a fixed allotment of metered calls.
 ///
 /// `created_at` was **appended** to the persisted shape, so entries written by an
