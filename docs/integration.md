@@ -1028,8 +1028,8 @@ separately) so the script also runs `finalize_settlement` once
    allocated calls at settlement makes the lease immediately settleable
    without waiting for `duration_secs` to expire.
 5. **Build and sign `usage_attestation_message`.** Encodes the canonical
-   57-byte big-endian message:
-   `b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)`
+   89-byte big-endian message:
+   `b"keylease/usage-attestation/v2" || contract_id (32 bytes) || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)`
    and signs the raw bytes with Ed25519 (no pre-hashing).
 6. **Submit `settle_lease_attested`.** Passes the `UsageAttestation` JSON
    payload (`lease_id`, `service_id`, `verified_calls`, `valid_until`,
@@ -1045,15 +1045,16 @@ separately) so the script also runs `finalize_settlement` once
 The configured service attestor signs the exact domain-separated bytes described
 in the [contract reference](contract-reference.md#settle_lease_attested). This
 example uses Python's `cryptography` Ed25519 implementation. Run the signer in a
-trusted environment; never commit or print the attestor seed. Set `LEASE_ID`,
-`SERVICE_ID`, `VERIFIED_CALLS` and `VALID_UNTIL` from the lease and current ledger
-state, and enter the 32-byte seed at the hidden prompt:
+trusted environment; never commit or print the attestor seed. Set `CONTRACT_ID`
+(the registry's `C...` address), `LEASE_ID`, `SERVICE_ID`, `VERIFIED_CALLS` and
+`VALID_UNTIL` from the deployment, the lease and current ledger state, and enter the 32-byte seed at the hidden prompt:
 
 ```bash
 read -rsp 'Attestor seed (hex): ' ATTESTOR_SEED_HEX; echo
 export ATTESTOR_SEED_HEX
-export LEASE_ID SERVICE_ID VERIFIED_CALLS VALID_UNTIL
+export CONTRACT_ID LEASE_ID SERVICE_ID VERIFIED_CALLS VALID_UNTIL
 ATTESTATION_JSON=$(python3 - <<'PY'
+import base64
 import json
 import os
 import struct
@@ -1064,14 +1065,17 @@ lease_id = int(os.environ['LEASE_ID'])
 service_id = int(os.environ['SERVICE_ID'])
 verified_calls = int(os.environ['VERIFIED_CALLS'])
 valid_until = int(os.environ['VALID_UNTIL'])
+# 32-byte contract id: strkey payload without version byte and checksum.
+contract_id = base64.b32decode(os.environ['CONTRACT_ID'])[1:33]
 message = (
-    b'keylease/usage-attestation/v1'
+    b'keylease/usage-attestation/v2'
+    + contract_id
     + struct.pack('>Q', lease_id)
     + struct.pack('>Q', service_id)
     + struct.pack('>I', verified_calls)
     + struct.pack('>Q', valid_until)
 )
-if len(message) != 57:
+if len(message) != 89:
     raise SystemExit(f'unexpected attestation message size: {len(message)}')
 seed = bytes.fromhex(os.environ['ATTESTOR_SEED_HEX'])
 if len(seed) != 32:

@@ -92,6 +92,18 @@ pub struct ProtocolFeeSet {
     pub fee_recipient: Option<Address>,
 }
 
+/// Emitted when the admin sets or clears the cap on total escrowed value.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowCapSet {
+    /// Payload schema version; see the module docs.
+    pub schema_version: u32,
+    /// Admin that authorized the change.
+    pub admin: Address,
+    /// New cap in the token's smallest unit, or `None` when cleared.
+    pub cap: Option<i128>,
+}
+
 /// Emitted when a provider publishes a leasable service.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

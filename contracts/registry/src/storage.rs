@@ -64,7 +64,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
@@ -211,6 +211,12 @@ pub enum DataKey {
     ServiceRetired(u64),
     /// Ascending lease-id index for each current consumer, lazily filtered after transfers.
     ConsumerLeases(Address),
+    /// Sum of `locked_deposit` still held in escrow (instance storage).
+    /// Appended; an absent key means zero.
+    TotalLocked,
+    /// Admin-configured cap on [`DataKey::TotalLocked`] (instance storage).
+    /// Appended; an absent key means no cap.
+    EscrowCap,
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +348,54 @@ pub fn fee_recipient(env: &Env) -> Option<Address> {
         .instance()
         .get(&DataKey::FeeRecipient)
         .unwrap_or(None)
+}
+
+// ---------------------------------------------------------------------------
+// Escrow totals
+// ---------------------------------------------------------------------------
+
+/// Value currently held in escrow for leases; absent means zero.
+pub fn total_locked(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::TotalLocked)
+        .unwrap_or(0)
+}
+
+pub fn set_total_locked(env: &Env, total: i128) {
+    env.storage().instance().set(&DataKey::TotalLocked, &total);
+}
+
+/// Lower the escrow counter by `amount` released from escrow.
+///
+/// A lease created before the counter existed was never added to it, so the
+/// result is floored at zero instead of failing: releasing legacy escrow must
+/// never be blocked by bookkeeping.
+pub fn release_locked(env: &Env, amount: i128) -> Result<(), Error> {
+    let total = total_locked(env)
+        .checked_sub(amount)
+        .ok_or(Error::Overflow)?
+        .max(0);
+    set_total_locked(env, total);
+    Ok(())
+}
+
+/// Configured cap on the escrow total; absent means no cap.
+pub fn escrow_cap(env: &Env) -> Option<i128> {
+    env.storage()
+        .instance()
+        .get(&DataKey::EscrowCap)
+        .unwrap_or(None)
+}
+
+pub fn set_escrow_cap(env: &Env, cap: Option<i128>) {
+    match cap {
+        Some(cap) => env
+            .storage()
+            .instance()
+            .set(&DataKey::EscrowCap, &Some(cap)),
+        None => env.storage().instance().remove(&DataKey::EscrowCap),
+    }
 }
 
 // ---------------------------------------------------------------------------
