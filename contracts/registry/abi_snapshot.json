@@ -746,7 +746,7 @@
   },
   {
     "function_v0": {
-      "doc": "Approve an early cancellation and release the refund immediately.\\nRequires the service provider's auth.\\n\\nThe provider reports the `verified_calls` it actually served for the\\nlease. The payout is `verified_calls * rate_per_call` and the refund is\\n`locked_deposit - payout`, which is exactly the unused-call amount at the\\nstored rate. Both amounts are integers in the token's smallest unit, so\\nthere is no rounding. The lease is settled in the same transaction, so it\\ncannot be settled or revoked again.",
+      "doc": "Approve an early cancellation and release the refund immediately.\\nRequires the service provider's auth.\\n\\nThe provider reports the `verified_calls` it actually served for the\\nlease. The payout is `verified_calls * rate_per_call` and the refund is\\n`locked_deposit - payout`, which is exactly the unused-call amount at the\\nstored rate. Both amounts are integers in the token's smallest unit, so\\nthere is no rounding. The lease is settled in the same transaction, so it\\ncannot be settled or revoked again.\\n\\nA service with a single attestor or an attestor set must use\\n[`KeyLeaseRegistry::approve_early_cancel_attested`] or\\n[`KeyLeaseRegistry::approve_early_cancel_threshold`]; this\\nplain path is rejected with [`Error::AttestationRequired`] so the\\nprovider cannot bypass attestation by routing a payout through an\\nearly cancellation.",
       "name": "approve_early_cancel",
       "inputs": [
         {
@@ -1814,7 +1814,7 @@
   },
   {
     "function_v0": {
-      "doc": "Query whether the registry is currently paused by admin emergency action.\\n\\nAn upgraded deployment that has never called `pause` reports `false`.",
+      "doc": "",
       "name": "is_paused",
       "inputs": [],
       "outputs": [
@@ -2113,6 +2113,147 @@
               }
             },
             "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Approve an early cancellation with a signed usage attestation. Requires\\nprovider auth.\\n\\nThe attestation is checked exactly as in\\n[`KeyLeaseRegistry::settle_lease_attested`] before any state change or\\ntoken transfer; every rule of\\n[`KeyLeaseRegistry::approve_early_cancel`] then applies.",
+      "name": "approve_early_cancel_attested",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "UsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Approve an early cancellation with an M-of-N threshold usage\\nattestation. Requires provider auth.\\n\\nThe attestation is checked exactly as in\\n[`KeyLeaseRegistry::settle_lease_threshold_attested`] before any state\\nchange or token transfer.",
+      "name": "approve_early_cancel_threshold",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "ThresholdUsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Set or clear the cap on the total value held in escrow. Admin only.\\n\\n`Some(cap)` makes [`KeyLeaseRegistry::create_lease`] and every other\\nlease-creation path reject, with [`Error::EscrowCapExceeded`] and before\\nany token transfer, a lease whose deposit would push\\n[`KeyLeaseRegistry::total_locked`] above `cap`. `None` removes the cap.\\n\\nThe cap must be positive and may not be set below the value already\\nlocked ([`Error::InvalidEscrowCap`]): lowering it under live escrow\\nwould leave the registry permanently over its own limit. To freeze new\\nleases entirely, use [`KeyLeaseRegistry::pause`] instead. Existing\\nleases are never affected by the cap.",
+      "name": "set_escrow_cap",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "cap",
+          "type_": {
+            "option": {
+              "value_type": "i128"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Query whether the registry is currently paused by admin emergency action.\\n\\nAn upgraded deployment that has never called `pause` reports `false`.\\nTotal token value currently held in escrow for leases: every\\n`locked_deposit` not yet paid out. A lease counts from creation until\\nits funds leave escrow \\xe2\\x80\\x94 approved early cancellation, revocation, or\\nfinalization / challenge resolution of its settlement. Proposing a\\nsettlement does not change it, because the funds stay in escrow during\\nthe challenge window.\\n\\nLeases created before this counter existed are not included; their\\nrelease lowers the counter no further than zero. Read-only: it never\\nextends a TTL.",
+      "name": "total_locked",
+      "inputs": [],
+      "outputs": [
+        "i128"
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "The configured escrow cap (`None` when uncapped) and the current\\n[`KeyLeaseRegistry::total_locked`]. Read-only.",
+      "name": "get_escrow_cap",
+      "inputs": [],
+      "outputs": [
+        {
+          "tuple": {
+            "value_types": [
+              {
+                "option": {
+                  "value_type": "i128"
+                }
+              },
+              "i128"
+            ]
           }
         }
       ]
@@ -2508,6 +2649,41 @@
           "type_": {
             "option": {
               "value_type": "address"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the admin sets or clears the cap on total escrowed value.",
+      "lib": "",
+      "name": "EscrowCapSet",
+      "prefix_topics": [
+        "escrow_cap_set"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that authorized the change.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "New cap in the token's smallest unit, or `None` when cleared.",
+          "name": "cap",
+          "type_": {
+            "option": {
+              "value_type": "i128"
             }
           },
           "location": "data"
@@ -3733,7 +3909,7 @@
           "value": 18
         },
         {
-          "doc": "The service requires an attestation, and plain `settle_lease` cannot\\nsupply one.",
+          "doc": "The service requires an attestation, and plain `settle_lease` or\\n`approve_early_cancel` cannot supply one.",
           "name": "AttestationRequired",
           "value": 19
         },
@@ -3961,6 +4137,16 @@
           "doc": "The provider retired the service, so it can no longer be used for new leases.",
           "name": "ServiceRetired",
           "value": 64
+        },
+        {
+          "doc": "Creating the lease would push the total escrowed value above the\\nadmin-configured cap set with `set_escrow_cap`.",
+          "name": "EscrowCapExceeded",
+          "value": 65
+        },
+        {
+          "doc": "`set_escrow_cap` was given a non-positive cap, or one below the value\\nalready locked in escrow.",
+          "name": "InvalidEscrowCap",
+          "value": 66
         }
       ]
     }

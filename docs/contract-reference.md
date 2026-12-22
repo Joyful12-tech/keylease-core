@@ -500,7 +500,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `remaining_calls` | `(lease_id: u64) -> Result<u32, Error>` | Number of calls still available on a lease (zero once settled/expired). |
 | `locked_balance` | `(lease_id: u64) -> Result<i128, Error>` | Escrow balance owed to a lease, in token stroops, at the current ledger time. |
 | `get_settlement` | `(lease_id: u64) -> Result<Settlement, Error>` | Fetch the settlement proposed for a lease. |
-| `is_paused` | `() -> bool` | Query whether the registry is currently paused by admin emergency action. |
+| `is_paused` | `() -> bool` |  |
 | `get_services` | `(start: u64, limit: u32) -> Result<ServicePage, Error>` | One bounded page of the service catalogue, ascending by id. |
 | `get_leases` | `(start: u64, limit: u32) -> Result<LeasePage, Error>` | One bounded page of the lease record, ascending by id. |
 | `set_usage_delegate` | `(consumer: Address, lease_id: u64, delegate: Option<Address>) -> Result<(), Error>` | Grant service access to one presenter, or pass None to revoke access. |
@@ -511,6 +511,11 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `bump_services` | `(service_ids: Vec<u64>) -> Result<(), Error>` | Extend the storage entries of 1 to 20 distinct registered services atomically. |
 | `set_service_limits` | `(provider: Address, service_id: u64, max_calls: u32, max_duration_secs: u64) -> Result<(), Error>` | Configure or clear per-service maximum calls and duration for new leases. |
 | `get_service_limits` | `(service_id: u64) -> Result<ServiceLimits, Error>` | Read a service's configured lease limits (zeros mean unset / protocol default). |
+| `approve_early_cancel_attested` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: UsageAttestation) -> Result<(), Error>` | Approve an early cancellation with a signed usage attestation. |
+| `approve_early_cancel_threshold` | `(provider: Address, lease_id: u64, verified_calls: u32, attestation: ThresholdUsageAttestation) -> Result<(), Error>` | Approve an early cancellation with an M-of-N threshold usage attestation. |
+| `set_escrow_cap` | `(admin: Address, cap: Option<i128>) -> Result<(), Error>` | Set or clear the cap on the total value held in escrow. |
+| `total_locked` | `() -> i128` | Query whether the registry is currently paused by admin emergency action. |
+| `get_escrow_cap` | `() -> (Option<i128>, i128)` | The configured escrow cap (`None` when uncapped) and the current `KeyLeaseRegistry::total_locked`. |
 <!-- END ABI_FUNCTIONS -->
 
 ---
@@ -597,6 +602,39 @@ Configure the protocol fee charged on provider earnings, and its recipient.
   locked when `settle_lease` proposes a split, so changing it later does not
   alter a settlement already inside its challenge window. The fee is never
   charged on a revoked lease or on the unused consumer refund.
+
+### `set_escrow_cap`
+
+```rust
+pub fn set_escrow_cap(env: Env, admin: Address, cap: Option<i128>) -> Result<(), Error>
+```
+
+Set or clear the cap on the total value held in escrow, for a staged mainnet
+value ramp.
+
+- **Caller / auth:** `admin`, and `admin` must match the stored admin.
+- **Preconditions:** `Some(cap)` must be positive and at least the current
+  `total_locked`. The cap cannot be lowered below the value already locked; to
+  stop new leases entirely, use `pause`. `None` removes the cap.
+- **State:** sets or removes `EscrowCap`; extends instance TTL.
+- **Effects:** while a cap is set, every lease-creation path rejects a lease
+  whose deposit would push `total_locked` above it with `EscrowCapExceeded`,
+  before any state write or token transfer. Existing leases are unaffected.
+- **Events:** `escrow_cap_set { schema_version, admin, cap }`.
+- **Errors:** `NotInitialized`, `Unauthorized`, `InvalidEscrowCap`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
+
+### Escrow total (`total_locked`)
+
+`TotalLocked` (instance storage) is the sum of `locked_deposit` still held in
+escrow. It rises in `create_lease` (and every other creation path) and falls,
+with checked arithmetic, when funds leave escrow: `approve_early_cancel` (and
+its attested variants), `revoke_expired_lease(s)`, `finalize_settlement(s)` and
+`resolve_challenge` (payout + protocol fee + refund). Proposing a settlement
+(`settle_lease*`) leaves it unchanged because the funds stay in escrow during
+the challenge window. At any time it equals the sum of `locked_balance` over all
+leases created since the counter was introduced; leases created before it are
+not counted, and releasing them lowers the counter no further than zero.
 
 ### `propose_upgrade`
 
@@ -1209,14 +1247,56 @@ balance immediately.
   request, then transfers the payout and refund.
 - **Events:** `lease_cancelled { lease_id, provider, consumer, verified_calls,
   payout, refund }`.
-- **Errors:** `LeaseNotFound`, `Unauthorized`, `LeaseAlreadySettled`,
-  `CancellationNotRequested`, `InvalidCalls`, `TokenNotSet`, `Overflow`.
+- **Errors:** `LeaseNotFound`, `AttestationRequired`, `Unauthorized`,
+  `LeaseAlreadySettled`, `CancellationNotRequested`, `InvalidCalls`,
+  `TokenNotSet`, `Overflow`.
+- **Attestation:** on a service with a single attestor or an attestor set, this
+  plain path returns `AttestationRequired` before any state change, so a
+  provider cannot bypass attestation by routing the payout through an early
+  cancellation. Use `approve_early_cancel_attested` or
+  `approve_early_cancel_threshold` instead. Services without an attestor are
+  unaffected.
+- **Escrow total:** lowers `total_locked` by `locked_deposit`.
 - **Notes:** there is no rounding: the rate is a per-call integer and the refund
   is the exact value of whole unused calls. Approval is allowed after expiry when
   the request was filed before it. After expiry the consumer may still revoke the
   lease once the 24-hour grace window has elapsed, so whichever path resolves
   first settles the lease and the other is rejected with `LeaseAlreadySettled`.
   The lease cannot be settled or revoked again once approved.
+
+### `approve_early_cancel_attested`
+
+```rust
+pub fn approve_early_cancel_attested(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: UsageAttestation,
+) -> Result<(), Error>
+```
+
+Approve an early cancellation on a single-attestor service. The attestation is
+checked exactly as in `settle_lease_attested` (`AttestationStale`,
+`AttestationMismatch`, `AttestorNotConfigured`, `AttestationRequired` when the
+service uses a threshold set, host signature failure) before any state change;
+every rule of `approve_early_cancel` then applies.
+
+### `approve_early_cancel_threshold`
+
+```rust
+pub fn approve_early_cancel_threshold(
+    env: Env,
+    provider: Address,
+    lease_id: u64,
+    verified_calls: u32,
+    attestation: ThresholdUsageAttestation,
+) -> Result<(), Error>
+```
+
+Approve an early cancellation on a threshold-attested service. The attestation
+is checked exactly as in `settle_lease_threshold_attested` before any state
+change; every rule of `approve_early_cancel` then applies.
 
 ### `create_lease_for`
 
@@ -1827,6 +1907,8 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `locked_balance` | `(env, lease_id: u64) -> Result<i128, Error>` | `locked_deposit`; stays at `locked_deposit` while a settlement is pending or challenged; `0` once finalized or revoked |
 | `get_settlement` | `(env, lease_id: u64) -> Result<Settlement, Error>` | the `Settlement`, else `SettlementNotFound` |
 | `is_paused` | `(env) -> bool` | `true` while admin emergency pause blocks new commitments; absent flag reads `false` |
+| `total_locked` | `(env) -> i128` | total value held in escrow for leases; never extends a TTL |
+| `get_escrow_cap` | `(env) -> (Option<i128>, i128)` | configured escrow cap (`None` when uncapped) and the current `total_locked` |
 | `service_stats` | `(env, service_id: u64) -> Result<ServiceStats, Error>` | cumulative settled leases / calls / payout, else `ServiceNotFound` |
 | `get_usage_delegate` | `(env, lease_id: u64) -> Result<Option<Address>, Error>` | current presenter, if any |
 | `get_challenged_leases` | `(env, after: u64, limit: u32) -> Result<ChallengePage, Error>` | open challenges in ascending order |
@@ -1968,6 +2050,7 @@ because topics are positional and indexers filter on them.
 | `registry_initialized` | — | `schema_version`, `admin` |
 | `escrow_token_set` | — | `schema_version`, `admin`, `token` |
 | `protocol_fee_set` | — | `schema_version`, `admin`, `fee_bps`, `fee_recipient` |
+| `escrow_cap_set` | — | `schema_version`, `admin`, `cap` |
 | `service_registered` | `service_id` | `schema_version`, `provider`, `rate_per_call`, `endpoint_hash` |
 | `service_status_changed` | `service_id` | `schema_version`, `provider`, `is_active` |
 | `service_retired` | `service_id` | `schema_version`, `provider` |
@@ -2191,20 +2274,30 @@ next write stores the current shape.
 
 `usage_attestation_message` returns the exact bytes an attestor signs with
 Ed25519 (no pre-hashing). `ATTESTATION_MESSAGE_LEN` is
-`ATTESTATION_DOMAIN.len() + 8 + 8 + 4 + 8 = 57`:
+`ATTESTATION_DOMAIN.len() + 32 + 8 + 8 + 4 + 8 = 89`:
 
 ```text
-b"keylease/usage-attestation/v1" || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)
+b"keylease/usage-attestation/v2" || contract_id (32 bytes) || lease_id (u64) || service_id (u64) || verified_calls (u32) || valid_until (u64)
 ```
+
+`contract_id` is the 32-byte id of the registry contract the attestation is
+for — the payload of its `C...` strkey (strkey-decode it and drop the version
+byte and checksum). The contract verifies against
+`env.current_contract_address()`, so a signature for one deployment is rejected
+by any other deployment that uses the same attestor key. The domain moved from
+`v1` to `v2` with this change; `v1` signatures are no longer accepted.
 
 Every integer is fixed-width big-endian: zero and maximum-width values keep the
 same length and position.
 
-Pinned vector for `lease_id = 1`, `service_id = 0x0102030405060708`,
+Pinned vector for contract
+`CDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBKN4` (id `c0` × 32),
+`lease_id = 1`, `service_id = 0x0102030405060708`,
 `verified_calls = 0x0a0b0c0d` and `valid_until = 0x1112131415161718`:
 
 ```text
-keylease/usage-attestation/v1   29 bytes of ASCII domain separator
+keylease/usage-attestation/v2   29 bytes of ASCII domain separator
+c0 c0 … c0                      contract_id     (32 bytes)
 00 00 00 00 00 00 00 01         lease_id        (u64, big-endian)
 01 02 03 04 05 06 07 08         service_id      (u64, big-endian)
 0a 0b 0c 0d                     verified_calls  (u32, big-endian)
@@ -2212,7 +2305,7 @@ keylease/usage-attestation/v1   29 bytes of ASCII domain separator
 ```
 
 The test `test_usage_attestation_message_matches_documented_canonical_vector`
-pins these 57 bytes.
+pins these 89 bytes.
 
 ## Storage layout
 
@@ -2414,7 +2507,7 @@ table together.
 | 16 | `DurationTooLong` | Lease duration exceeds `MAX_LEASE_DURATION_SECS`, so its storage entry could not be kept alive for the whole term. |
 | 17 | `DepositTooLarge` | Deposit exceeds `MAX_LEASE_DEPOSIT`. |
 | 18 | `AttestorNotConfigured` | The service has no attestor configured, so `settle_lease_attested` is the wrong entry point for it. |
-| 19 | `AttestationRequired` | The service requires an attestation, and plain `settle_lease` cannot supply one. |
+| 19 | `AttestationRequired` | The service requires an attestation, and plain `settle_lease` or `approve_early_cancel` cannot supply one. |
 | 20 | `AttestationMismatch` | The attestation is for a different lease, service or call count than the settlement it is presented with. |
 | 21 | `AttestationStale` | The attestation's `valid_until` has already passed. |
 | 22 | `NoPendingUpgrade` | There is no pending upgrade to execute or cancel. |
@@ -2460,6 +2553,8 @@ table together.
 | 62 | `NoPendingLeaseTransfer` | No lease transfer proposal is pending for the lease. |
 | 63 | `LeaseTransferExpired` | The pending lease transfer is past its `expires_at` and can no longer be accepted. |
 | 64 | `ServiceRetired` | The provider retired the service, so it can no longer be used for new leases. |
+| 65 | `EscrowCapExceeded` | Creating the lease would push the total escrowed value above the admin-configured cap set with `set_escrow_cap`. |
+| 66 | `InvalidEscrowCap` | `set_escrow_cap` was given a non-positive cap, or one below the value already locked in escrow. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI

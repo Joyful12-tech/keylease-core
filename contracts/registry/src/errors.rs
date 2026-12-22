@@ -49,8 +49,8 @@ pub enum Error {
     /// The service has no attestor configured, so `settle_lease_attested` is the
     /// wrong entry point for it. Plain `settle_lease` is.
     AttestorNotConfigured = 18,
-    /// The service requires an attestation, and plain `settle_lease` cannot
-    /// supply one.
+    /// The service requires an attestation, and plain `settle_lease` or
+    /// `approve_early_cancel` cannot supply one.
     AttestationRequired = 19,
     /// The attestation is for a different lease, service or call count than the
     /// settlement it is presented with.
@@ -161,4 +161,10 @@ pub enum Error {
     LeaseTransferExpired = 63,
     /// The provider retired the service, so it can no longer be used for new leases.
     ServiceRetired = 64,
+    /// Creating the lease would push the total escrowed value above the
+    /// admin-configured cap set with `set_escrow_cap`.
+    EscrowCapExceeded = 65,
+    /// `set_escrow_cap` was given a non-positive cap, or one below the value
+    /// already locked in escrow.
+    InvalidEscrowCap = 66,
 }

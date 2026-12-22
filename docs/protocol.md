@@ -171,8 +171,10 @@ protocol fee and the consumer refund.
 By default the provider is trusted to report `verified_calls`. A provider can
 opt a service into a stronger mode with `set_service_attestor`: settlement must
 then be submitted through `settle_lease_attested` with an ed25519 signature over
-`usage_attestation_message`, which binds the lease id, service id and reported
-call count. Clearing the attestor (`None`) restores the default unsigned mode.
+`usage_attestation_message`, which binds the registry contract id, lease id,
+service id and reported call count. Early cancellations on such a service must
+use `approve_early_cancel_attested` (or `approve_early_cancel_threshold`); the
+plain `approve_early_cancel` returns `AttestationRequired`. Clearing the attestor (`None`) restores the default unsigned mode.
 
 ### The consumer challenge window
 

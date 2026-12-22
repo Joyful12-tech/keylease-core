@@ -105,12 +105,12 @@ mod test_ed25519;
 #[cfg(test)]
 mod test_wasm;
 
-use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{contract, contractimpl, token, xdr::ToXdr, Address, Bytes, BytesN, Env, String};
 
 pub use crate::errors::Error;
 pub use crate::events::{
     AdminTransferAccepted, AdminTransferCanceled, AdminTransferProposed, ContractUpgraded,
-    EmergencyPaused, EmergencyUnpaused, EscrowTokenSet, LeaseCancellationRejected,
+    EmergencyPaused, EmergencyUnpaused, EscrowCapSet, EscrowTokenSet, LeaseCancellationRejected,
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
@@ -254,12 +254,16 @@ pub const MAX_ATTESTOR_SET_SIZE: u32 = 16;
 /// other contract or purpose that happens to sign the same integers, and it is
 /// versioned so the message layout can change without old signatures becoming
 /// ambiguous.
-pub const ATTESTATION_DOMAIN: &[u8] = b"keylease/usage-attestation/v1";
+///
+/// `v2` added the 32-byte registry contract id right after the domain, so a
+/// signature produced for one deployment is rejected by every other deployment
+/// that shares the attestor key. `v1` signatures are no longer accepted.
+pub const ATTESTATION_DOMAIN: &[u8] = b"keylease/usage-attestation/v2";
 
 /// Byte length of [`usage_attestation_message`]: the domain separator followed
-/// by `lease_id` (u64), `service_id` (u64), `verified_calls` (u32) and
-/// `valid_until` (u64), each big-endian.
-pub const ATTESTATION_MESSAGE_LEN: usize = ATTESTATION_DOMAIN.len() + 8 + 8 + 4 + 8;
+/// by the registry contract id (32 bytes), `lease_id` (u64), `service_id`
+/// (u64), `verified_calls` (u32) and `valid_until` (u64), each big-endian.
+pub const ATTESTATION_MESSAGE_LEN: usize = ATTESTATION_DOMAIN.len() + 32 + 8 + 8 + 4 + 8;
 
 /// The exact bytes an attestor signs for a settlement.
 ///
@@ -269,12 +273,18 @@ pub const ATTESTATION_MESSAGE_LEN: usize = ATTESTATION_DOMAIN.len() + 8 + 8 + 4 
 /// signature, which is what makes a mismatched or stale payload detectable
 /// on-chain instead of being a matter of trusting the caller.
 ///
+/// `contract` is the registry the attestation is for; the contract verifies
+/// against `env.current_contract_address()`. Its 32-byte contract id (the
+/// payload of its `C...` strkey) is bound into the message so a signature for
+/// one deployment cannot be replayed against another.
+///
 /// The attestor signs these bytes directly using Ed25519. Soroban's
 /// `Crypto::ed25519_verify` verifies the supplied message as-is, so callers
 /// must not pre-hash it. Exposed so an attestor service and its callers build
 /// the message with the same code the contract verifies against.
 pub fn usage_attestation_message(
     env: &Env,
+    contract: &Address,
     lease_id: u64,
     service_id: u64,
     verified_calls: u32,
@@ -283,6 +293,8 @@ pub fn usage_attestation_message(
     let mut buf = [0u8; ATTESTATION_MESSAGE_LEN];
     let mut at = ATTESTATION_DOMAIN.len();
     buf[..at].copy_from_slice(ATTESTATION_DOMAIN);
+    buf[at..at + 32].copy_from_slice(&contract_id_bytes(env, contract));
+    at += 32;
     buf[at..at + 8].copy_from_slice(&lease_id.to_be_bytes());
     at += 8;
     buf[at..at + 8].copy_from_slice(&service_id.to_be_bytes());
@@ -292,6 +304,19 @@ pub fn usage_attestation_message(
     buf[at..at + 8].copy_from_slice(&valid_until.to_be_bytes());
 
     Bytes::from_slice(env, &buf)
+}
+
+/// The raw 32-byte id behind `address`: the contract hash of a `C...`
+/// address (the payload its strkey encodes).
+///
+/// Every Soroban address encodes as an XDR `ScVal::Address` whose last 32
+/// bytes are that id, so this avoids the SDK's hazmat address API.
+fn contract_id_bytes(env: &Env, address: &Address) -> [u8; 32] {
+    let xdr = address.clone().to_xdr(env);
+    let len = xdr.len();
+    let mut id = [0u8; 32];
+    xdr.slice(len - 32..len).copy_into_slice(&mut id);
+    id
 }
 
 /// How long a proposed admin transfer stays acceptable.
@@ -482,6 +507,39 @@ impl KeyLeaseRegistry {
             admin,
             fee_bps,
             fee_recipient,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Set or clear the cap on the total value held in escrow. Admin only.
+    ///
+    /// `Some(cap)` makes [`KeyLeaseRegistry::create_lease`] and every other
+    /// lease-creation path reject, with [`Error::EscrowCapExceeded`] and before
+    /// any token transfer, a lease whose deposit would push
+    /// [`KeyLeaseRegistry::total_locked`] above `cap`. `None` removes the cap.
+    ///
+    /// The cap must be positive and may not be set below the value already
+    /// locked ([`Error::InvalidEscrowCap`]): lowering it under live escrow
+    /// would leave the registry permanently over its own limit. To freeze new
+    /// leases entirely, use [`KeyLeaseRegistry::pause`] instead. Existing
+    /// leases are never affected by the cap.
+    pub fn set_escrow_cap(env: Env, admin: Address, cap: Option<i128>) -> Result<(), Error> {
+        admin.require_auth();
+        require_admin(&env, &admin)?;
+        storage::check_schema(&env)?;
+
+        if let Some(cap) = cap {
+            if cap <= 0 || cap < storage::total_locked(&env) {
+                return Err(Error::InvalidEscrowCap);
+            }
+        }
+        storage::set_escrow_cap(&env, cap);
+        storage::extend_instance_ttl(&env);
+        EscrowCapSet {
+            schema_version: EVENT_SCHEMA_VERSION,
+            admin,
+            cap,
         }
         .publish(&env);
         Ok(())
@@ -1368,6 +1426,13 @@ impl KeyLeaseRegistry {
     /// stored rate. Both amounts are integers in the token's smallest unit, so
     /// there is no rounding. The lease is settled in the same transaction, so it
     /// cannot be settled or revoked again.
+    ///
+    /// A service with a single attestor or an attestor set must use
+    /// [`KeyLeaseRegistry::approve_early_cancel_attested`] or
+    /// [`KeyLeaseRegistry::approve_early_cancel_threshold`]; this
+    /// plain path is rejected with [`Error::AttestationRequired`] so the
+    /// provider cannot bypass attestation by routing a payout through an
+    /// early cancellation.
     pub fn approve_early_cancel(
         env: Env,
         provider: Address,
@@ -1377,7 +1442,66 @@ impl KeyLeaseRegistry {
         provider.require_auth();
         storage::check_schema(&env)?;
 
-        let mut lease = storage::get_lease(&env, lease_id)?;
+        let lease = storage::get_lease(&env, lease_id)?;
+        if storage::get_service_attestor(&env, lease.service_id).is_some()
+            || storage::get_service_attestors(&env, lease.service_id).is_some()
+        {
+            return Err(Error::AttestationRequired);
+        }
+        Self::_approve_early_cancel_body(env, provider, lease, verified_calls)
+    }
+
+    /// Approve an early cancellation with a signed usage attestation. Requires
+    /// provider auth.
+    ///
+    /// The attestation is checked exactly as in
+    /// [`KeyLeaseRegistry::settle_lease_attested`] before any state change or
+    /// token transfer; every rule of
+    /// [`KeyLeaseRegistry::approve_early_cancel`] then applies.
+    pub fn approve_early_cancel_attested(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: UsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_attestation(&env, &lease, verified_calls, &attestation)?;
+        Self::_approve_early_cancel_body(env, provider, lease, verified_calls)
+    }
+
+    /// Approve an early cancellation with an M-of-N threshold usage
+    /// attestation. Requires provider auth.
+    ///
+    /// The attestation is checked exactly as in
+    /// [`KeyLeaseRegistry::settle_lease_threshold_attested`] before any state
+    /// change or token transfer.
+    pub fn approve_early_cancel_threshold(
+        env: Env,
+        provider: Address,
+        lease_id: u64,
+        verified_calls: u32,
+        attestation: ThresholdUsageAttestation,
+    ) -> Result<(), Error> {
+        provider.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease = storage::get_lease(&env, lease_id)?;
+        verify_threshold_attestation(&env, &lease, verified_calls, &attestation)?;
+        Self::_approve_early_cancel_body(env, provider, lease, verified_calls)
+    }
+
+    /// Shared early-cancel approval after any attestation check.
+    fn _approve_early_cancel_body(
+        env: Env,
+        provider: Address,
+        mut lease: Lease,
+        verified_calls: u32,
+    ) -> Result<(), Error> {
+        let lease_id = lease.lease_id;
         require_lease_provider(&env, &lease, &provider)?;
         if lease.settled {
             return Err(Error::LeaseAlreadySettled);
@@ -1400,6 +1524,7 @@ impl KeyLeaseRegistry {
         // otherwise `service_stats` would under-report revenue that left
         // escrow. Revocation, which pays the provider nothing, stays out.
         storage::record_settlement(&env, lease.service_id, verified_calls, payout)?;
+        storage::release_locked(&env, lease.locked_deposit)?;
 
         let token_addr = storage::get_token(&env).ok_or(Error::TokenNotSet)?;
         let contract = env.current_contract_address();
@@ -2494,6 +2619,26 @@ impl KeyLeaseRegistry {
     /// Query whether the registry is currently paused by admin emergency action.
     ///
     /// An upgraded deployment that has never called `pause` reports `false`.
+    /// Total token value currently held in escrow for leases: every
+    /// `locked_deposit` not yet paid out. A lease counts from creation until
+    /// its funds leave escrow — approved early cancellation, revocation, or
+    /// finalization / challenge resolution of its settlement. Proposing a
+    /// settlement does not change it, because the funds stay in escrow during
+    /// the challenge window.
+    ///
+    /// Leases created before this counter existed are not included; their
+    /// release lowers the counter no further than zero. Read-only: it never
+    /// extends a TTL.
+    pub fn total_locked(env: Env) -> i128 {
+        storage::total_locked(&env)
+    }
+
+    /// The configured escrow cap (`None` when uncapped) and the current
+    /// [`KeyLeaseRegistry::total_locked`]. Read-only.
+    pub fn get_escrow_cap(env: Env) -> (Option<i128>, i128) {
+        (storage::escrow_cap(&env), storage::total_locked(&env))
+    }
+
     pub fn is_paused(env: Env) -> bool {
         storage::is_paused(&env)
     }
@@ -2611,6 +2756,13 @@ fn pay_settlement(
         settlement.verified_calls
     };
     storage::record_settlement(env, settlement.service_id, paid_calls, payout)?;
+    // Everything the settlement holds leaves escrow here: payout, fee and
+    // refund together equal the lease's original `locked_deposit`.
+    let released = payout
+        .checked_add(refund)
+        .and_then(|sum| sum.checked_add(protocol_fee))
+        .ok_or(Error::Overflow)?;
+    storage::release_locked(env, released)?;
 
     settlement.payout = payout;
     settlement.refund = refund;
@@ -2852,6 +3004,14 @@ fn mint_lease(
     // fail before mutating state.
     let token_addr = storage::get_token(env).ok_or(Error::TokenNotSet)?;
 
+    // The escrow cap is checked before any state write or token call.
+    let new_total = storage::total_locked(env)
+        .checked_add(required_deposit)
+        .ok_or(Error::Overflow)?;
+    if storage::escrow_cap(env).is_some_and(|cap| new_total > cap) {
+        return Err(Error::EscrowCapExceeded);
+    }
+
     let now = env.ledger().timestamp();
     let expires_at = now.checked_add(duration_secs).ok_or(Error::Overflow)?;
 
@@ -2872,6 +3032,7 @@ fn mint_lease(
     // checks-effects-interactions: the lease exists before the token is
     // called, and the whole transaction reverts if the transfer does.
     storage::save_lease(env, &lease);
+    storage::set_total_locked(env, new_total);
     storage::extend_instance_ttl(env);
     // `get_service` above is a pure read, so an actively-leased service is
     // kept alive by the lease that consumes it.
@@ -2944,6 +3105,7 @@ fn verify_attestation(
     // before settlement writes or token transfers are reached.
     let message = usage_attestation_message(
         env,
+        &env.current_contract_address(),
         attestation.lease_id,
         attestation.service_id,
         attestation.verified_calls,
@@ -3068,6 +3230,7 @@ fn verify_threshold_attestation(
 
     let message = usage_attestation_message(
         env,
+        &env.current_contract_address(),
         attestation.lease_id,
         attestation.service_id,
         attestation.verified_calls,
@@ -3186,6 +3349,7 @@ fn revoke_batch(env: &Env, consumer: Address, ids: soroban_sdk::Vec<u64>) -> Res
         // with `LeaseNotTransferable`, so the stale proposal is inert until the
         // consumer cancels or replaces it.
     }
+    storage::release_locked(env, total)?;
     if total > 0 {
         let token = storage::get_token(env).ok_or(Error::TokenNotSet)?;
         transfer_exact(
