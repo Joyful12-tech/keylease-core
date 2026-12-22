@@ -49,8 +49,8 @@ pub enum Error {
     /// The service has no attestor configured, so `settle_lease_attested` is the
     /// wrong entry point for it. Plain `settle_lease` is.
     AttestorNotConfigured = 18,
-    /// The service requires an attestation, and plain `settle_lease` cannot
-    /// supply one.
+    /// The service requires an attestation, and plain `settle_lease` or
+    /// `approve_early_cancel` cannot supply one.
     AttestationRequired = 19,
     /// The attestation is for a different lease, service or call count than the
     /// settlement it is presented with.
@@ -105,10 +105,10 @@ pub enum Error {
     AdminTransferExpired = 41,
     /// The proposed admin is the current admin; a transfer must change hands.
     InvalidAdmin = 42,
-    /// `register_service` was called with an all-zero `endpoint_hash`, which
-    /// commits to nothing and is treated as a placeholder. Appended after the
-    /// schema-versioning and admin-transfer codes so every number already
-    /// published keeps its meaning.
+    /// `register_service` or `update_service` was called with an all-zero
+    /// `endpoint_hash`, which commits to nothing and is treated as a placeholder.
+    /// Appended after the schema-versioning and admin-transfer codes so every
+    /// number already published keeps its meaning.
     InvalidEndpointHash = 43,
     /// The contract is currently paused by admin emergency action. New
     /// service registrations and lease creations are refused; settlements and
@@ -142,4 +142,42 @@ pub enum Error {
     DuplicateServiceId = 56,
     /// Requested calls or duration exceeds the service's configured lease limits.
     ServiceLimitExceeded = 57,
+    /// The single-key attestor public key is all zeroes, which cannot verify
+    /// any Ed25519 signature and would block every attested settlement.
+    InvalidAttestorKey = 58,
+    /// `propose_upgrade` was called with an all-zero Wasm hash, which names no
+    /// uploaded artifact and could only fail after the upgrade delay.
+    InvalidWasmHash = 59,
+    /// The registry contract's own address cannot be configured as the escrow
+    /// token.
+    InvalidToken = 60,
+    /// The address passed to `set_token` did not answer the read-only SEP-41
+    /// `balance` probe.
+    InvalidTokenInterface = 61,
+    /// No lease transfer proposal is pending for the lease.
+    NoPendingLeaseTransfer = 62,
+    /// The pending lease transfer is past its `expires_at` and can no longer
+    /// be accepted. The current consumer must propose again.
+    LeaseTransferExpired = 63,
+    /// The provider retired the service, so it can no longer be used for new leases.
+    ServiceRetired = 64,
+    /// Creating the lease would push the total escrowed value above the
+    /// admin-configured cap set with `set_escrow_cap`.
+    EscrowCapExceeded = 65,
+    /// `set_escrow_cap` was given a non-positive cap, or one below the value
+    /// already locked in escrow.
+    InvalidEscrowCap = 66,
+    /// The escrow token cannot be changed while any lease is unsettled or a
+    /// settlement remains pending.
+    EscrowTokenLocked = 67,
+    /// No protocol fee change is pending.
+    NoPendingProtocolFee = 68,
+    /// A pending protocol fee change cannot execute before its delay elapses.
+    ProtocolFeeDelayNotElapsed = 69,
+    /// The open-lease limit must be positive when set.
+    InvalidOpenLeaseLimit = 70,
+    /// The consumer already holds the configured open-lease limit.
+    OpenLeaseLimitExceeded = 71,
+    /// An attestation's validity window exceeds the maximum allowed duration.
+    AttestationValidityTooLong = 72,
 }

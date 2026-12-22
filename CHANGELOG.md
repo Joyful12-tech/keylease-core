@@ -8,7 +8,29 @@ version in [`Cargo.toml`](./Cargo.toml). Per-release notes live in
 
 ## [Unreleased]
 
+### Security
+
+- Usage attestations now bind the registry contract id: the message domain is
+  `keylease/usage-attestation/v2` and `ATTESTATION_MESSAGE_LEN` is 89. A
+  signature for one deployment is rejected by another that shares the attestor
+  key. `v1` signatures are no longer accepted (#211).
+- `approve_early_cancel` returns `AttestationRequired` on attested services;
+  use the new `approve_early_cancel_attested` or `approve_early_cancel_threshold`
+  (#210).
+
 ### Added
+
+- `total_locked` view and an on-chain escrow counter kept in step with every
+  money path (#215).
+- Admin-only `set_escrow_cap` / `get_escrow_cap` with the `escrow_cap_set`
+  event and the `EscrowCapExceeded` (65) and `InvalidEscrowCap` (66) errors
+  (#213).
+
+- Permanent provider-only service retirement with a view and event. Retired
+  services cannot be reactivated, reconfigured or used for new leases, while
+  leases created before retirement keep their existing lifecycle paths.
+- Bounded `leases_for_consumer` pages, ordered by lease id and backed by an
+  additive consumer index that follows transfers without changing lease layout.
 
 - Bounded batch `finalize_settlements` entry point (up to 5 leases,
   permissionless, all-or-nothing validation before any transfer, duplicate

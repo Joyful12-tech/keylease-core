@@ -22,7 +22,7 @@
   },
   {
     "function_v0": {
-      "doc": "Trigger an emergency pause. Admin only.\\n\\nBlocks new service registrations and lease creations (including the\\ndelegated `create_lease_for` path). It deliberately does **not** block\\n[`KeyLeaseRegistry::settle_lease`] or\\n[`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay\\nreleasable during an incident.",
+      "doc": "Trigger an emergency pause. Admin only.\\n\\nBlocks new service registrations and lease creations (including the\\ndelegated `create_lease_for` path). It deliberately does **not** block\\n[`KeyLeaseRegistry::settle_lease`] or\\n[`KeyLeaseRegistry::revoke_expired_lease`]: escrowed funds must stay\\nreleasable during an incident.\\n\\nIdempotent: calling `pause` on an already-paused registry returns\\n`Ok(())` without writing storage or emitting a second event.",
       "name": "pause",
       "inputs": [
         {
@@ -43,7 +43,7 @@
   },
   {
     "function_v0": {
-      "doc": "Resume normal operations after an emergency pause. Admin only.",
+      "doc": "Resume normal operations after an emergency pause. Admin only.\\n\\nIdempotent: calling `unpause` on an unpaused registry returns `Ok(())`\\nwithout writing storage or emitting a second event.",
       "name": "unpause",
       "inputs": [
         {
@@ -64,7 +64,7 @@
   },
   {
     "function_v0": {
-      "doc": "Configure the SEP-41 token used to escrow deposits. Admin only.\\n\\nKept as a separate, admin-gated entry point so that deployments can point\\nthe registry at the native Stellar asset contract (SAC) or a custom SEP-41\\ntoken without redeploying the registry logic.\\n\\nRepeating the call with the token that is already configured is a **no-op**:\\nnothing is written, the instance TTL is not extended and no\\n`escrow_token_set` event is published, so an idempotent retry can never be\\nmistaken for a token migration. The no-op is decided *after*\\n`require_auth()` and the stored-admin check, so it cannot be used to probe\\nor bypass either of them.",
+      "doc": "Configure the SEP-41 token used to escrow deposits. Admin only.\\n\\nKept as a separate, admin-gated entry point so that deployments can point\\nthe registry at the native Stellar asset contract (SAC) or a custom SEP-41\\ntoken without redeploying the registry logic.\\n\\nThe registry's own address is rejected with `InvalidToken` before any\\nstorage write, so a lease transfer against the registry cannot call back\\ninto its exported functions.\\n\\nA new token address is probed with the read-only SEP-41 call\\n`balance(registry)` before it is stored. An address that does not answer\\nthat call is rejected with `InvalidTokenInterface`, writes nothing and\\npublishes no event. The probe moves no tokens. It is only an interface\\nsmoke test: a contract that implements `balance` can still fail or behave\\nbadly on `transfer`, and every deposit, payout and refund still checks\\nexact balance deltas at transfer time.\\n\\nRepeating the call with the token that is already configured is a **no-op**:\\nnothing is written, the instance TTL is not extended",
       "name": "set_token",
       "inputs": [
         {
@@ -90,7 +90,7 @@
   },
   {
     "function_v0": {
-      "doc": "Configure the protocol fee and its recipient. Admin only.\\n\\n`fee_bps` is in basis points (10,000 = 100%) and cannot exceed\\n[`MAX_PROTOCOL_FEE_BPS`]. A zero fee may have no recipient; a positive\\nfee requires one. The registry itself cannot be the recipient.\\n\\nThe configuration is read when a settlement is proposed, so it applies\\nto leases created before the change but never retroactively to a\\nsettlement already waiting out its challenge window.",
+      "doc": "Propose a protocol fee change. Admin only.\\n\\nDeprecated migration entry point: this call now queues the change for\\n[`FEE_CHANGE_DELAY_SECS`] and does not change the active fee immediately.",
       "name": "set_protocol_fee",
       "inputs": [
         {
@@ -125,7 +125,84 @@
   },
   {
     "function_v0": {
-      "doc": "Queue a Wasm upgrade behind the mandatory [`UPGRADE_DELAY_SECS`] delay.\\n\\nAdmin only. `new_wasm_hash` is the hash produced by\\n`stellar contract upload`. A new proposal replaces a pending one and\\nrestarts the delay, so the exit window can never be shortened. The hash\\nand the execution ledger timestamp are stored and reported by\\n[`UpgradeProposed`]; clients can read them with\\n[`KeyLeaseRegistry::get_pending_upgrade`].\\n\\nThe upgrade entry points are deliberately **not** gated on the schema\\ncheck: if an upgrade installs the wrong Wasm (for example an older\\nschema, which stops the registry with `SchemaVersionUnsupported`), the\\nadmin must still be able to propose and execute the right one. After an\\nupgrade that raises the schema, every state-changing entry point returns\\n`SchemaMigrationRequired` until [`KeyLeaseRegistry::migrate`] runs.",
+      "doc": "Queue a protocol fee and recipient change behind a 24-hour delay.",
+      "name": "propose_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "fee_bps",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Cancel a pending protocol fee change. Admin only.",
+      "name": "cancel_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Execute a protocol fee change after the mandatory delay. Admin only.",
+      "name": "execute_protocol_fee",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Queue a Wasm upgrade behind the mandatory [`UPGRADE_DELAY_SECS`] delay.\\n\\nAdmin only. `new_wasm_hash` is the hash produced by\\n`stellar contract upload`. A new proposal replaces a pending one and\\nrestarts the delay, so the exit window can never be shortened. The hash\\nand the execution ledger timestamp are stored and reported by\\n[`UpgradeProposed`]; clients can read them with\\n[`KeyLeaseRegistry::get_pending_upgrade`]. An all-zero hash is rejected\\nwith [`Error::InvalidWasmHash`] before anything is stored or published,\\nso a placeholder cannot occupy the pending slot for 24 hours.\\n\\nThe upgrade entry points are deliberately **not** gated on the schema\\ncheck: if an upgrade installs the wrong Wasm (for example an older\\nschema, which stops the registry with `SchemaVersionUnsupported`), the\\nadmin must still be able to propose and execute the right one. After an\\nupgrade that raises the schema, every state-changing entry point returns\\n`SchemaMigrationRequired` until [`KeyLeaseRegistry::migrate`] runs.",
       "name": "propose_upgrade",
       "inputs": [
         {
@@ -352,7 +429,33 @@
   },
   {
     "function_v0": {
-      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.",
+      "doc": "Permanently retire a service. Existing leases keep their settlement,\\nchallenge, cancellation and revocation paths; no new lease or service\\nconfiguration change is accepted after this point. Repeating the call\\nis an idempotent success that republishes the retirement event.",
+      "name": "retire_service",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Update the rate_per_call and/or endpoint_hash for a service.\\nOnly the owning provider may call this.\\n\\nExisting leases keep their original rate \\xe2\\x80\\x94 `locked_deposit` is escrowed\\nat the old rate and is not altered. Only *new* leases will use the\\nupdated rate.\\n\\nNon-positive `rate_per_call` values are rejected with `Error::InvalidRate`.\\nValues above [`MAX_RATE_PER_CALL`] are rejected with `Error::RateTooHigh`,\\nso an update cannot publish a price the listing path would have refused.\\nAn all-zero `endpoint_hash` is rejected with `Error::InvalidEndpointHash`,\\nmatching the registration path; the check runs before any write or event.",
       "name": "update_service",
       "inputs": [
         {
@@ -392,7 +495,7 @@
   },
   {
     "function_v0": {
-      "doc": "Opt a service into, out of, or onto a different settlement attestor.\\nOnly the owning provider may call this.\\n\\n`attestor` is an ed25519 public key. Once set, this service's leases can\\nonly be settled through [`KeyLeaseRegistry::settle_lease_attested`] with a payload\\nsigned by that key; [`KeyLeaseRegistry::settle_lease`] fails with\\n`AttestationRequired`. Passing `None` removes the requirement and restores\\nthe default trust model, so the no-attestor mode is one call away at all\\ntimes.\\n\\nOpting in or out takes effect for **every** unsettled lease of the\\nservice, not only for leases created afterwards: the requirement lives on\\nthe service, so a provider that mints leases and then opts in must have\\nthose leases attested too (or let the consumer reclaim them after the\\ngrace window). Opting out is the reverse and is always permitted, which\\nmeans a provider cannot strand a lease behind an attestor that stops\\nanswering: it can, and eventually must, choose between attesting and\\ndropping the requirement.\\n\\nThe attestor is ",
+      "doc": "Opt a service into, out of, or onto a different settlement attestor.\\nOnly the owning provider may call this.\\n\\n`attestor` is an ed25519 public key. An all-zero key is rejected with\\n[`Error::InvalidAttestorKey`] because it cannot verify any Ed25519\\nsignature. Once set, this service's leases can\\nonly be settled through [`KeyLeaseRegistry::settle_lease_attested`] with a payload\\nsigned by that key; [`KeyLeaseRegistry::settle_lease`] fails with\\n`AttestationRequired`. Passing `None` removes the requirement and restores\\nthe default trust model, so the no-attestor mode is one call away at all\\ntimes.\\n\\nOpting in or out takes effect for **every** unsettled lease of the\\nservice, not only for leases created afterwards: the requirement lives on\\nthe service, so a provider that mints leases and then opts in must have\\nthose leases attested too (or let the consumer reclaim them after the\\ngrace window). Opting out is the reverse and is always permitted, which\\nmeans a provider cannot strand a lease behind an attestor that stops\\na",
       "name": "set_service_attestor",
       "inputs": [
         {
@@ -720,7 +823,7 @@
   },
   {
     "function_v0": {
-      "doc": "Approve an early cancellation and release the refund immediately.\\nRequires the service provider's auth.\\n\\nThe provider reports the `verified_calls` it actually served for the\\nlease. The payout is `verified_calls * rate_per_call` and the refund is\\n`locked_deposit - payout`, which is exactly the unused-call amount at the\\nstored rate. Both amounts are integers in the token's smallest unit, so\\nthere is no rounding. The lease is settled in the same transaction, so it\\ncannot be settled or revoked again.",
+      "doc": "Approve an early cancellation and release the refund immediately.\\nRequires the service provider's auth.\\n\\nThe provider reports the `verified_calls` it actually served for the\\nlease. The payout is `verified_calls * rate_per_call` and the refund is\\n`locked_deposit - payout`, which is exactly the unused-call amount at the\\nstored rate. Both amounts are integers in the token's smallest unit, so\\nthere is no rounding. The lease is settled in the same transaction, so it\\ncannot be settled or revoked again.\\n\\nA service with a single attestor or an attestor set must use\\n[`KeyLeaseRegistry::approve_early_cancel_attested`] or\\n[`KeyLeaseRegistry::approve_early_cancel_threshold`]; this\\nplain path is rejected with [`Error::AttestationRequired`] so the\\nprovider cannot bypass attestation by routing a payout through an\\nearly cancellation.",
       "name": "approve_early_cancel",
       "inputs": [
         {
@@ -751,7 +854,7 @@
   },
   {
     "function_v0": {
-      "doc": "Transfer a lease to a new consumer, moving the access right and the\\nrefund path together. Requires the current consumer's auth.\\n\\nThe transfer is a direct assignment: the new consumer does not have to\\naccept it. Because the provider and every settlement path read\\n`lease.consumer`, a later settlement refunds `new_consumer` and the old\\nconsumer loses both the access right and any claim on the deposit.\\n\\nOnly an unsettled, unrevoked lease can change hands. A settled lease has\\nno rights left to transfer, and a settled lease is exactly what a\\nproposed settlement produces, so a lease inside a challenge window cannot\\nbe moved out from under its dispute.",
+      "doc": "Transfer a lease directly to a new consumer in one step, moving the\\naccess right and the refund path together. Requires the current\\nconsumer's auth.\\n\\nThis is the immediate alternative to the two-step\\n[`KeyLeaseRegistry::propose_lease_transfer`] /\\n[`KeyLeaseRegistry::accept_lease_transfer`] flow: the new consumer does\\nnot have to accept it, so a mistyped address permanently receives the\\nlease. Prefer the propose-and-accept flow; use this entry point only when\\nthe recipient is already verified and an immediate move is required.\\nA direct transfer clears any pending transfer proposal for the lease.\\n\\nBecause the provider and every settlement path read `lease.consumer`, a\\nlater settlement refunds `new_consumer` and the old consumer loses both\\nthe access right and any claim on the deposit.\\n\\nOnly an unsettled, unrevoked lease can change hands. A settled lease has\\nno rights left to transfer, and a settled lease is exactly what a\\nproposed settlement produces, so a lease inside a challenge window cannot\\nbe moved out fro",
       "name": "transfer_lease",
       "inputs": [
         {
@@ -768,6 +871,89 @@
           "doc": "",
           "name": "new_consumer",
           "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Propose a two-step lease transfer and return the ledger timestamp at\\nwhich the proposal expires. Requires the current consumer's auth.\\n\\nThis is the safe first half of moving a lease; nothing changes until\\n`new_consumer` calls [`KeyLeaseRegistry::accept_lease_transfer`] before\\n`expires_at` (`now + LEASE_TRANSFER_WINDOW_SECS`). A mistyped address\\ntherefore never receives the access right or the refund path. The lease\\nstays owned and usable by the current consumer until acceptance.\\n\\nA new proposal replaces any previous one for the lease and restarts the\\nwindow. Settlement, early-cancellation approval, a direct\\n[`KeyLeaseRegistry::transfer_lease`], or a cancellation clears the\\npending proposal. Revocation marks the lease settled and leaves the\\nproposal inert: `accept_lease_transfer` rejects it with\\n`LeaseNotTransferable`, and the current consumer can still cancel it.\\n\\n- **Auth:** `consumer`, which must be the lease's current consumer.\\n- **Preconditions:** the lease exists, is unsettled, and `new_consumer`\\ndiffers",
+      "name": "propose_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "new_consumer",
+          "type_": "address"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "u64",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Withdraw the pending lease transfer for `lease_id`. Requires the current\\nconsumer's auth.\\n\\nWorks whether or not the proposal has expired, so a stale proposal can\\nalways be cleared explicitly. The lease itself is unchanged.\\n\\n- **Auth:** `consumer`, which must be the lease's current consumer.\\n- **Preconditions:** a transfer proposal is pending for the lease.\\n- **Events:** `lease_transfer_canceled`.\\n- **Errors:** `LeaseNotFound`, `Unauthorized`, `NoPendingLeaseTransfer`,\\n`SchemaMigrationRequired`, `SchemaVersionUnsupported`.",
+      "name": "cancel_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Accept a pending lease transfer and become the lease's consumer.\\n\\nThe second half of the hand-over started by\\n[`KeyLeaseRegistry::propose_lease_transfer`]. Only the proposed recipient\\ncan accept, and only before `expires_at`; the outgoing consumer's\\nsignature alone can never move the lease, and the recipient's alone can\\nnever claim it without a live proposal.\\n\\n- **Auth:** `new_consumer`, which must be the proposed recipient.\\n- **Preconditions:** a proposal is pending, it names `new_consumer` and\\nthe current consumer as proposer, the lease is unsettled, and\\n`now < expires_at`.\\n- **Effects:** stores `new_consumer` as the lease owner, clears the\\nproposal, any pending early-cancellation request, and any usage\\ndelegate, then extends the lease TTL by saving it.\\n- **Events:** `lease_transfer_accepted` (and `usage_delegate_changed` if\\na delegate was cleared).\\n- **Errors:** `LeaseNotFound`, `NoPendingLeaseTransfer`, `Unauthorized`,\\n`LeaseNotTransferable`, `LeaseTransferExpired`, `SchemaMigrationRequired`,\\n`SchemaVersi",
+      "name": "accept_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "new_consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
         }
       ],
       "outputs": [
@@ -1168,6 +1354,24 @@
   },
   {
     "function_v0": {
+      "doc": "Pending protocol fee change waiting out its delay, if one has been proposed.",
+      "name": "get_pending_protocol_fee",
+      "inputs": [],
+      "outputs": [
+        {
+          "option": {
+            "value_type": {
+              "udt": {
+                "name": "PendingProtocolFee"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "The pending admin transfer, if any. Pure read.\\n\\nAn expired proposal is still returned (compare `expires_at` with the\\nledger time) until the admin cancels or replaces it; it can no longer be\\naccepted.",
       "name": "get_pending_admin",
       "inputs": [],
@@ -1177,6 +1381,30 @@
             "value_type": {
               "udt": {
                 "name": "PendingAdminTransfer"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "The pending lease transfer for `lease_id`, if any. Pure read.\\n\\nAn expired proposal is still returned (compare `expires_at` with the\\nledger time) until the consumer cancels or replaces it; it can no longer\\nbe accepted. Settlement, revocation or a direct transfer clears it.",
+      "name": "get_pending_lease_transfer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "option": {
+            "value_type": {
+              "udt": {
+                "name": "PendingLeaseTransfer"
               }
             }
           }
@@ -1216,6 +1444,20 @@
       "inputs": [],
       "outputs": [
         "u32"
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Return every public timing, bound and fee constant compiled into the\\nrunning Wasm.\\n\\nReaders use this instead of hardcoding values from documentation that\\ncan drift after an upgrade. Pure read: reads no storage and extends no\\nTTL.",
+      "name": "get_protocol_constants",
+      "inputs": [],
+      "outputs": [
+        {
+          "udt": {
+            "name": "ProtocolConstants"
+          }
+        }
       ]
     }
   },
@@ -1277,12 +1519,17 @@
       ],
       "outputs": [
         {
-          "option": {
-            "value_type": {
-              "bytes_n": {
-                "n": 32
+          "result": {
+            "ok_type": {
+              "option": {
+                "value_type": {
+                  "bytes_n": {
+                    "n": 32
+                  }
+                }
               }
-            }
+            },
+            "error_type": "error"
           }
         }
       ]
@@ -1339,6 +1586,62 @@
             "ok_type": {
               "udt": {
                 "name": "ProviderServicePage"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Whether the service has been permanently retired. Pure view.",
+      "name": "is_service_retired",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "bool",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "List lease ids currently owned by `consumer`, in ascending creation order.\\nTransfers are reflected immediately; the view consumes stale former-owner\\nentries and never extends the index or lease TTLs.",
+      "name": "leases_for_consumer",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "after",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "limit",
+          "type_": "u32"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "udt": {
+                "name": "ConsumerLeasePage"
               }
             },
             "error_type": "error"
@@ -1611,7 +1914,7 @@
   },
   {
     "function_v0": {
-      "doc": "Query whether the registry is currently paused by admin emergency action.\\n\\nAn upgraded deployment that has never called `pause` reports `false`.",
+      "doc": "Return whether the registry is currently paused.",
       "name": "is_paused",
       "inputs": [],
       "outputs": [
@@ -1916,6 +2219,207 @@
     }
   },
   {
+    "function_v0": {
+      "doc": "Set or clear the per-consumer cap on simultaneously unsettled leases for\\na service. Only the owning provider may call this. `None` clears the cap\\nand restores the default of no limit; `Some(limit)` must be positive.\\n\\nThe cap counts leases that are not yet settled or revoked. Settling,\\nrevoking, cancelling or resolving a lease frees a slot. Enforcement\\nhappens in [`KeyLeaseRegistry::create_lease`] and\\n[`KeyLeaseRegistry::create_lease_for`], returning\\n[`Error::OpenLeaseLimitExceeded`] once the consumer holds the limit.",
+      "name": "set_service_open_lease_limit",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "max_open_leases",
+          "type_": {
+            "option": {
+              "value_type": "u32"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Read a service's per-consumer open-lease cap (`None` means no cap).",
+      "name": "get_service_open_lease_limit",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": {
+              "option": {
+                "value_type": "u32"
+              }
+            },
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Approve an early cancellation with a signed usage attestation. Requires\\nprovider auth.\\n\\nThe attestation is checked exactly as in\\n[`KeyLeaseRegistry::settle_lease_attested`] before any state change or\\ntoken transfer; every rule of\\n[`KeyLeaseRegistry::approve_early_cancel`] then applies.",
+      "name": "approve_early_cancel_attested",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "UsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Approve an early cancellation with an M-of-N threshold usage\\nattestation. Requires provider auth.\\n\\nThe attestation is checked exactly as in\\n[`KeyLeaseRegistry::settle_lease_threshold_attested`] before any state\\nchange or token transfer.",
+      "name": "approve_early_cancel_threshold",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "provider",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "lease_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "verified_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "attestation",
+          "type_": {
+            "udt": {
+              "name": "ThresholdUsageAttestation"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Set or clear the cap on the total value held in escrow. Admin only.\\n\\n`Some(cap)` makes [`KeyLeaseRegistry::create_lease`] and every other\\nlease-creation path reject, with [`Error::EscrowCapExceeded`] and before\\nany token transfer, a lease whose deposit would push\\n[`KeyLeaseRegistry::total_locked`] above `cap`. `None` removes the cap.\\n\\nThe cap must be positive and may not be set below the value already\\nlocked ([`Error::InvalidEscrowCap`]): lowering it under live escrow\\nwould leave the registry permanently over its own limit. To freeze new\\nleases entirely, use [`KeyLeaseRegistry::pause`] instead. Existing\\nleases are never affected by the cap.",
+      "name": "set_escrow_cap",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "admin",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "cap",
+          "type_": {
+            "option": {
+              "value_type": "i128"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Query whether the registry is currently paused by admin emergency action.\\n\\nAn upgraded deployment that has never called `pause` reports `false`.\\nTotal token value currently held in escrow for leases: every\\n`locked_deposit` not yet paid out. A lease counts from creation until\\nits funds leave escrow \\xe2\\x80\\x94 approved early cancellation, revocation, or\\nfinalization / challenge resolution of its settlement. Proposing a\\nsettlement does not change it, because the funds stay in escrow during\\nthe challenge window.\\n\\nLeases created before this counter existed are not included; their\\nrelease lowers the counter no further than zero. Read-only: it never\\nextends a TTL.",
+      "name": "total_locked",
+      "inputs": [],
+      "outputs": [
+        "i128"
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "The configured escrow cap (`None` when uncapped) and the current\\n[`KeyLeaseRegistry::total_locked`]. Read-only.",
+      "name": "get_escrow_cap",
+      "inputs": [],
+      "outputs": [
+        {
+          "tuple": {
+            "value_types": [
+              {
+                "option": {
+                  "value_type": "i128"
+                }
+              },
+              "i128"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  {
     "udt_struct_v0": {
       "doc": "A read-only snapshot of a lease and its derived admission state.",
       "lib": "",
@@ -2038,6 +2542,34 @@
   },
   {
     "udt_struct_v0": {
+      "doc": "One page of a consumer's currently owned lease ids.",
+      "lib": "",
+      "name": "ConsumerLeasePage",
+      "fields": [
+        {
+          "doc": "`true` once the consumer's index is exhausted; `next == 0` means no index.",
+          "name": "done",
+          "type_": "bool"
+        },
+        {
+          "doc": "Lease ids the consumer owns right now, ascending by id.",
+          "name": "lease_ids",
+          "type_": {
+            "vec": {
+              "element_type": "u64"
+            }
+          }
+        },
+        {
+          "doc": "How many index entries this call consumed. Pass it back as `after`.",
+          "name": "next",
+          "type_": "u32"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
       "doc": "What [`crate::KeyLeaseRegistry::preview_settlement`] computes for a lease,\\nwithout proposing anything.\\n\\nThe amounts are the split `settle_lease` would save at the same ledger\\ntime for the same `verified_calls`: `earned` is the gross amount for the\\nverified calls at the lease's locked rate, `protocol_fee` is withheld from\\nit, `payout` is what the provider would receive, and `refund` is the\\nunused deposit the consumer would get back. `challengeable_until` is when\\na proposal made now could first be finalized, so it drifts as the ledger\\nadvances.",
       "lib": "",
       "name": "SettlementPreview",
@@ -2105,6 +2637,113 @@
           "doc": "Calls the preview assumes were served.",
           "name": "verified_calls",
           "type_": "u32"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "Public timing, bound and fee constants compiled into the running Wasm.\\n\\nReturned by [`crate::KeyLeaseRegistry::get_protocol_constants`] so\\nintegrators read the live values instead of hardcoding numbers from docs\\nthat can drift after an upgrade.",
+      "lib": "",
+      "name": "ProtocolConstants",
+      "fields": [
+        {
+          "doc": "Seconds a pending admin transfer remains acceptable.",
+          "name": "admin_transfer_window_secs",
+          "type_": "u64"
+        },
+        {
+          "doc": "Basis-point denominator for protocol fee rates.",
+          "name": "basis_points_denominator",
+          "type_": "u32"
+        },
+        {
+          "doc": "Seconds after a settlement proposal during which the consumer may challenge.",
+          "name": "challenge_window_secs",
+          "type_": "u64"
+        },
+        {
+          "doc": "Maximum keys in one threshold attestor set.",
+          "name": "max_attestor_set_size",
+          "type_": "u32"
+        },
+        {
+          "doc": "Maximum services in one atomic TTL bump batch.",
+          "name": "max_bump_batch",
+          "type_": "u32"
+        },
+        {
+          "doc": "Maximum settlements in one atomic finalization batch.",
+          "name": "max_finalize_batch",
+          "type_": "u32"
+        },
+        {
+          "doc": "Maximum escrow deposit for one lease, in token base units.",
+          "name": "max_lease_deposit",
+          "type_": "i128"
+        },
+        {
+          "doc": "Maximum lease duration in seconds.",
+          "name": "max_lease_duration_secs",
+          "type_": "u64"
+        },
+        {
+          "doc": "Maximum page size for paged views, in entries.",
+          "name": "max_page_size",
+          "type_": "u32"
+        },
+        {
+          "doc": "Maximum protocol fee in basis points.",
+          "name": "max_protocol_fee_bps",
+          "type_": "u32"
+        },
+        {
+          "doc": "Maximum per-call rate a service may publish, in token base units.",
+          "name": "max_rate_per_call",
+          "type_": "i128"
+        },
+        {
+          "doc": "Maximum leases in one atomic refund batch.",
+          "name": "max_revoke_batch",
+          "type_": "u32"
+        },
+        {
+          "doc": "Seconds after lease expiry during which only the provider may settle.",
+          "name": "settle_grace_period_secs",
+          "type_": "u64"
+        },
+        {
+          "doc": "Seconds between proposing and executing a Wasm upgrade.",
+          "name": "upgrade_delay_secs",
+          "type_": "u64"
+        }
+      ]
+    }
+  },
+  {
+    "udt_struct_v0": {
+      "doc": "A proposed protocol fee change waiting out its mandatory delay.",
+      "lib": "",
+      "name": "PendingProtocolFee",
+      "fields": [
+        {
+          "doc": "Ledger timestamp at which execution becomes legal.",
+          "name": "execute_after",
+          "type_": "u64"
+        },
+        {
+          "doc": "Fee in basis points (10,000 basis points = 100%).",
+          "name": "fee_bps",
+          "type_": "u32"
+        },
+        {
+          "doc": "Recipient that will receive the fee.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          }
         }
       ]
     }
@@ -2208,6 +2847,170 @@
   },
   {
     "event_v0": {
+      "doc": "Emitted when the admin proposes a timelocked protocol fee change.",
+      "lib": "",
+      "name": "ProtocolFeeProposed",
+      "prefix_topics": [
+        "protocol_fee_proposed"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that proposed the change.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed fee in basis points.",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed fee recipient.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        },
+        {
+          "doc": "Earliest ledger timestamp at which the proposal may execute.",
+          "name": "execute_after",
+          "type_": "u64",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the admin cancels a pending protocol fee change.",
+      "lib": "",
+      "name": "ProtocolFeeCanceled",
+      "prefix_topics": [
+        "protocol_fee_canceled"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that cancelled the proposal.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Cancelled fee in basis points.",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Cancelled fee recipient.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when a timelocked protocol fee change executes.",
+      "lib": "",
+      "name": "ProtocolFeeExecuted",
+      "prefix_topics": [
+        "protocol_fee_executed"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that executed the proposal.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Active fee in basis points.",
+          "name": "fee_bps",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Active fee recipient.",
+          "name": "fee_recipient",
+          "type_": {
+            "option": {
+              "value_type": "address"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the admin sets or clears the cap on total escrowed value.",
+      "lib": "",
+      "name": "EscrowCapSet",
+      "prefix_topics": [
+        "escrow_cap_set"
+      ],
+      "params": [
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Admin that authorized the change.",
+          "name": "admin",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "New cap in the token's smallest unit, or `None` when cleared.",
+          "name": "cap",
+          "type_": {
+            "option": {
+              "value_type": "i128"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
       "doc": "Emitted when a provider publishes a leasable service.",
       "lib": "",
       "name": "ServiceRegistered",
@@ -2284,6 +3087,37 @@
           "doc": "New status: `true` accepts new leases, `false` only lets existing ones settle.",
           "name": "is_active",
           "type_": "bool",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when a provider permanently retires a service.",
+      "lib": "",
+      "name": "ServiceRetired",
+      "prefix_topics": [
+        "service_retired"
+      ],
+      "params": [
+        {
+          "doc": "Service that was retired.",
+          "name": "service_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Provider that owns the service.",
+          "name": "provider",
+          "type_": "address",
           "location": "data"
         }
       ],
@@ -2521,6 +3355,123 @@
         },
         {
           "doc": "Previous consumer, which authorized the transfer.",
+          "name": "from",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "New consumer and owner of the refund path.",
+          "name": "to",
+          "type_": "address",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the current consumer proposes a two-step lease transfer.\\n\\nOwnership does not move yet: the lease stays with `from` until `to` calls\\n`accept_lease_transfer` before `expires_at`. A later proposal for the same\\nlease supersedes this one, and settlement, revocation, cancellation or a\\ndirect transfer clears it.",
+      "lib": "",
+      "name": "LeaseTransferProposed",
+      "prefix_topics": [
+        "lease_transfer_proposed"
+      ],
+      "params": [
+        {
+          "doc": "Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease that would change hands.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Current consumer that authorized the proposal and remains owner until\\nacceptance.",
+          "name": "from",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed recipient that must accept before `expires_at`.",
+          "name": "to",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Ledger timestamp from which the proposal can no longer be accepted.",
+          "name": "expires_at",
+          "type_": "u64",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the current consumer cancels a pending lease transfer.",
+      "lib": "",
+      "name": "LeaseTransferCanceled",
+      "prefix_topics": [
+        "lease_transfer_canceled"
+      ],
+      "params": [
+        {
+          "doc": "Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease whose proposal was withdrawn.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Current consumer that authorized the cancellation.",
+          "name": "from",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Proposed recipient whose offer was withdrawn.",
+          "name": "to",
+          "type_": "address",
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
+    "event_v0": {
+      "doc": "Emitted when the proposed recipient accepts a lease transfer and ownership\\nmoves to them.",
+      "lib": "",
+      "name": "LeaseTransferAccepted",
+      "prefix_topics": [
+        "lease_transfer_accepted"
+      ],
+      "params": [
+        {
+          "doc": "Schema version of this payload; see [`EVENT_SCHEMA_VERSION`].",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Lease that changed hands.",
+          "name": "lease_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Previous consumer that proposed the transfer.",
           "name": "from",
           "type_": "address",
           "location": "data"
@@ -3179,6 +4130,47 @@
     }
   },
   {
+    "event_v0": {
+      "doc": "Emitted when a provider sets or clears the per-consumer open-lease cap for\\na service.",
+      "lib": "",
+      "name": "ServiceOpenLeaseLimitSet",
+      "prefix_topics": [
+        "service_open_lease_limit_set"
+      ],
+      "params": [
+        {
+          "doc": "Service whose cap changed.",
+          "name": "service_id",
+          "type_": "u64",
+          "location": "topic_list"
+        },
+        {
+          "doc": "Payload schema version; see the module docs.",
+          "name": "schema_version",
+          "type_": "u32",
+          "location": "data"
+        },
+        {
+          "doc": "Provider that owns the service.",
+          "name": "provider",
+          "type_": "address",
+          "location": "data"
+        },
+        {
+          "doc": "Maximum number of simultaneously unsettled leases a consumer may hold,\\nor `None` when the cap is cleared.",
+          "name": "max_open_leases",
+          "type_": {
+            "option": {
+              "value_type": "u32"
+            }
+          },
+          "location": "data"
+        }
+      ],
+      "data_format": "map"
+    }
+  },
+  {
     "udt_error_enum_v0": {
       "doc": "Contract-level error codes returned by [`crate::KeyLeaseRegistry`].\\n * Codes are stable and start at 1 (`0` is reserved by the host for success).\\n * New codes must be appended; codes are part of the ABI.\\n * The full mapping is pinned by `ERROR_ABI` in `test.rs`; extend it on append.",
       "lib": "",
@@ -3275,7 +4267,7 @@
           "value": 18
         },
         {
-          "doc": "The service requires an attestation, and plain `settle_lease` cannot\\nsupply one.",
+          "doc": "The service requires an attestation, and plain `settle_lease` or\\n`approve_early_cancel` cannot supply one.",
           "name": "AttestationRequired",
           "value": 19
         },
@@ -3395,7 +4387,7 @@
           "value": 42
         },
         {
-          "doc": "`register_service` was called with an all-zero `endpoint_hash`, which\\ncommits to nothing and is treated as a placeholder. Appended after the\\nschema-versioning and admin-transfer codes so every number already\\npublished keeps its meaning.",
+          "doc": "`register_service` or `update_service` was called with an all-zero\\n`endpoint_hash`, which commits to nothing and is treated as a placeholder.\\nAppended after the schema-versioning and admin-transfer codes so every\\nnumber already published keeps its meaning.",
           "name": "InvalidEndpointHash",
           "value": 43
         },
@@ -3468,6 +4460,81 @@
           "doc": "Requested calls or duration exceeds the service's configured lease limits.",
           "name": "ServiceLimitExceeded",
           "value": 57
+        },
+        {
+          "doc": "The single-key attestor public key is all zeroes, which cannot verify\\nany Ed25519 signature and would block every attested settlement.",
+          "name": "InvalidAttestorKey",
+          "value": 58
+        },
+        {
+          "doc": "`propose_upgrade` was called with an all-zero Wasm hash, which names no\\nuploaded artifact and could only fail after the upgrade delay.",
+          "name": "InvalidWasmHash",
+          "value": 59
+        },
+        {
+          "doc": "The registry contract's own address cannot be configured as the escrow\\ntoken.",
+          "name": "InvalidToken",
+          "value": 60
+        },
+        {
+          "doc": "The address passed to `set_token` did not answer the read-only SEP-41\\n`balance` probe.",
+          "name": "InvalidTokenInterface",
+          "value": 61
+        },
+        {
+          "doc": "No lease transfer proposal is pending for the lease.",
+          "name": "NoPendingLeaseTransfer",
+          "value": 62
+        },
+        {
+          "doc": "The pending lease transfer is past its `expires_at` and can no longer\\nbe accepted. The current consumer must propose again.",
+          "name": "LeaseTransferExpired",
+          "value": 63
+        },
+        {
+          "doc": "The provider retired the service, so it can no longer be used for new leases.",
+          "name": "ServiceRetired",
+          "value": 64
+        },
+        {
+          "doc": "Creating the lease would push the total escrowed value above the\\nadmin-configured cap set with `set_escrow_cap`.",
+          "name": "EscrowCapExceeded",
+          "value": 65
+        },
+        {
+          "doc": "`set_escrow_cap` was given a non-positive cap, or one below the value\\nalready locked in escrow.",
+          "name": "InvalidEscrowCap",
+          "value": 66
+        },
+        {
+          "doc": "The escrow token cannot be changed while any lease is unsettled or a\\nsettlement remains pending.",
+          "name": "EscrowTokenLocked",
+          "value": 67
+        },
+        {
+          "doc": "No protocol fee change is pending.",
+          "name": "NoPendingProtocolFee",
+          "value": 68
+        },
+        {
+          "doc": "A pending protocol fee change cannot execute before its delay elapses.",
+          "name": "ProtocolFeeDelayNotElapsed",
+          "value": 69
+        },
+        {
+          "doc": "The open-lease limit must be positive when set.",
+          "name": "InvalidOpenLeaseLimit",
+          "value": 70
+        },
+        {
+          "doc": "The consumer already holds the configured open-lease limit.",
+          "name": "OpenLeaseLimitExceeded",
+          "value": 71
+        },
+        {
+          "doc": "An attestation's validity window exceeds the maximum allowed duration.",
+          "name": "AttestationValidityTooLong",
+          "value": 72
         }
       ]
     }

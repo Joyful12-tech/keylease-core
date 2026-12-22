@@ -19,6 +19,9 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_unpause().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_token().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_protocol_fee().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_propose_protocol_fee().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_cancel_protocol_fee().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_execute_protocol_fee().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_propose_upgrade().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_cancel_upgrade().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_execute_upgrade().to_vec(),
@@ -28,6 +31,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_accept_admin().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_register_service().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_service_active().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_retire_service().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_update_service().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_service_attestor().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_service_attestors().to_vec(),
@@ -40,6 +44,9 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_reject_early_cancel().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_approve_early_cancel().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_transfer_lease().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_propose_lease_transfer().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_cancel_lease_transfer().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_accept_lease_transfer().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease_attested().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_settle_lease_threshold_attested().to_vec(),
@@ -55,16 +62,21 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_get_token().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_protocol_fee().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_pending_upgrade().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_pending_protocol_fee().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_pending_admin().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_pending_lease_transfer().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_version().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_schema_version().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_code_schema_version().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_protocol_constants().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_service_count().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_lease_count().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_service().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_service_attestor().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_service_attestors().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_services_for_provider().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_is_service_retired().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_leases_for_consumer().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_lease().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_lease_bundle().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_quote_lease().to_vec(),
@@ -86,6 +98,13 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::KeyLeaseRegistry::spec_xdr_bump_services().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_set_service_limits().to_vec(),
         crate::KeyLeaseRegistry::spec_xdr_get_service_limits().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_set_service_open_lease_limit().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_service_open_lease_limit().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_approve_early_cancel_attested().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_approve_early_cancel_threshold().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_set_escrow_cap().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_total_locked().to_vec(),
+        crate::KeyLeaseRegistry::spec_xdr_get_escrow_cap().to_vec(),
     ];
     for xdr in fns {
         entries.push(ScSpecEntry::from_xdr(xdr, Limits::none()).unwrap());
@@ -100,9 +119,16 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
     entries.push(ScSpecEntry::from_xdr(crate::ChallengePage::spec_xdr(), Limits::none()).unwrap());
     entries.push(ScSpecEntry::from_xdr(crate::ServiceLimits::spec_xdr(), Limits::none()).unwrap());
     entries
+        .push(ScSpecEntry::from_xdr(crate::ConsumerLeasePage::spec_xdr(), Limits::none()).unwrap());
+    entries
         .push(ScSpecEntry::from_xdr(crate::SettlementPreview::spec_xdr(), Limits::none()).unwrap());
     entries.push(
         ScSpecEntry::from_xdr(crate::EarlyCancelPreview::spec_xdr(), Limits::none()).unwrap(),
+    );
+    entries
+        .push(ScSpecEntry::from_xdr(crate::ProtocolConstants::spec_xdr(), Limits::none()).unwrap());
+    entries.push(
+        ScSpecEntry::from_xdr(crate::PendingProtocolFee::spec_xdr(), Limits::none()).unwrap(),
     );
 
     // Events
@@ -110,13 +136,21 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::events::RegistryInitialized::spec_xdr().to_vec(),
         crate::events::EscrowTokenSet::spec_xdr().to_vec(),
         crate::events::ProtocolFeeSet::spec_xdr().to_vec(),
+        crate::events::ProtocolFeeProposed::spec_xdr().to_vec(),
+        crate::events::ProtocolFeeCanceled::spec_xdr().to_vec(),
+        crate::events::ProtocolFeeExecuted::spec_xdr().to_vec(),
+        crate::events::EscrowCapSet::spec_xdr().to_vec(),
         crate::events::ServiceRegistered::spec_xdr().to_vec(),
         crate::events::ServiceStatusChanged::spec_xdr().to_vec(),
+        crate::events::ServiceRetired::spec_xdr().to_vec(),
         crate::events::ServiceRateUpdated::spec_xdr().to_vec(),
         crate::events::ServiceAttestorSet::spec_xdr().to_vec(),
         crate::events::ServiceAttestorsSet::spec_xdr().to_vec(),
         crate::events::LeaseCreated::spec_xdr().to_vec(),
         crate::events::LeaseTransferred::spec_xdr().to_vec(),
+        crate::events::LeaseTransferProposed::spec_xdr().to_vec(),
+        crate::events::LeaseTransferCanceled::spec_xdr().to_vec(),
+        crate::events::LeaseTransferAccepted::spec_xdr().to_vec(),
         crate::events::LeaseSettlementProposed::spec_xdr().to_vec(),
         crate::events::LeaseChallenged::spec_xdr().to_vec(),
         crate::events::LeaseChallengeCancelled::spec_xdr().to_vec(),
@@ -134,6 +168,7 @@ fn collect_spec_entries() -> Vec<ScSpecEntry> {
         crate::events::EmergencyUnpaused::spec_xdr().to_vec(),
         crate::events::UsageDelegateChanged::spec_xdr().to_vec(),
         crate::events::ServiceLimitsSet::spec_xdr().to_vec(),
+        crate::events::ServiceOpenLeaseLimitSet::spec_xdr().to_vec(),
     ];
     for xdr in events {
         entries.push(ScSpecEntry::from_xdr(xdr, Limits::none()).unwrap());

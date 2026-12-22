@@ -16,6 +16,8 @@
 //! | `pause`, `unpause` | extend | — | — |
 //! | `migrate` (when it migrates) | extend | — | — |
 //! | `propose_admin`, `cancel_admin_transfer`, `accept_admin` | extend | — | — |
+//! | `propose_lease_transfer` | — | — | pending transfer entry extends |
+//! | `cancel_lease_transfer`, `accept_lease_transfer` | — | — | extend on accept (save), pending entry removed |
 //! | `set_token` | extend, unless the token is unchanged | — | — |
 //! | `set_service_active`, `update_service` | — | extend (save) | — |
 //! | `set_service_attestor` | — | attestor entry extends when set, is removed when cleared | — |
@@ -62,7 +64,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol, TryFromVal, V
 /// | Version | Layout |
 /// | --- | --- |
 /// | `0` | v0.2.x and earlier: the v1 layout without a `SchemaVersion` entry |
-/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)` |
+/// | `1` | `Admin`, `Token`, `ServiceCount`, `LeaseCount`, `Service(u64)`, `Lease(u64)`, `ServiceStats(u64)`, `LeaseRevoked(u64)`, `ServiceAttestor(u64)`, `PendingUpgrade`, `ProviderServices(Address)`, `CancelRequest(u64)`, `Settlement(u64)`, `SchemaVersion`, `PendingAdmin`, `Paused`, `ProtocolFeeBps`, `FeeRecipient`, `SettlementFee(u64)`, `ServiceAttestorSet(u64)`, `PendingLeaseTransfer(u64)`, `ServiceRetired(u64)`, `ConsumerLeases(Address)`, `TotalLocked`, `EscrowCap` |
 ///
 /// Every key in `1` other than `SchemaVersion` that v0.2.x did not have reads
 /// as absent on legacy data and defaults safely, so `0 -> 1` rewrites nothing.
@@ -77,9 +79,9 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 
 use crate::errors::Error;
 use crate::types::{
-    AttestorSet, CancelRequest, Lease, LeasePage, PendingAdminTransfer, PendingUpgrade,
-    ProviderServicePage, Service, ServiceLimits, ServicePage, ServiceStats, Settlement,
-    SettlementFee,
+    AttestorSet, CancelRequest, ConsumerLeasePage, Lease, LeasePage, PendingAdminTransfer,
+    PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade, ProviderServicePage, Service,
+    ServiceLimits, ServicePage, ServiceStats, Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -200,6 +202,27 @@ pub enum DataKey {
     Challenges(u32, u64),
     /// Optional per-service lease limits stored separately from `Service`.
     ServiceLimits(u64),
+    /// Pending two-step lease transfer by lease id (persistent storage).
+    ///
+    /// Appended; an absent key means no transfer proposal is pending, so
+    /// existing lease entries and older data need no migration.
+    PendingLeaseTransfer(u64),
+    /// One-way retirement marker, kept alongside the service while it is bumped.
+    ServiceRetired(u64),
+    /// Ascending lease-id index for each current consumer, lazily filtered after transfers.
+    ConsumerLeases(Address),
+    /// Sum of `locked_deposit` still held in escrow (instance storage).
+    /// Appended; an absent key means zero.
+    TotalLocked,
+    /// Admin-configured cap on [`DataKey::TotalLocked`] (instance storage).
+    /// Appended; an absent key means no cap.
+    EscrowCap,
+    /// Pending, time-locked protocol fee change (instance storage).
+    PendingProtocolFee,
+    /// Optional per-service cap on unsettled leases per consumer.
+    ServiceOpenLeaseLimit(u64),
+    /// Unsettled lease count for a consumer and service.
+    ConsumerOpenLeases(u64, Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +357,54 @@ pub fn fee_recipient(env: &Env) -> Option<Address> {
 }
 
 // ---------------------------------------------------------------------------
+// Escrow totals
+// ---------------------------------------------------------------------------
+
+/// Value currently held in escrow for leases; absent means zero.
+pub fn total_locked(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::TotalLocked)
+        .unwrap_or(0)
+}
+
+pub fn set_total_locked(env: &Env, total: i128) {
+    env.storage().instance().set(&DataKey::TotalLocked, &total);
+}
+
+/// Lower the escrow counter by `amount` released from escrow.
+///
+/// A lease created before the counter existed was never added to it, so the
+/// result is floored at zero instead of failing: releasing legacy escrow must
+/// never be blocked by bookkeeping.
+pub fn release_locked(env: &Env, amount: i128) -> Result<(), Error> {
+    let total = total_locked(env)
+        .checked_sub(amount)
+        .ok_or(Error::Overflow)?
+        .max(0);
+    set_total_locked(env, total);
+    Ok(())
+}
+
+/// Configured cap on the escrow total; absent means no cap.
+pub fn escrow_cap(env: &Env) -> Option<i128> {
+    env.storage()
+        .instance()
+        .get(&DataKey::EscrowCap)
+        .unwrap_or(None)
+}
+
+pub fn set_escrow_cap(env: &Env, cap: Option<i128>) {
+    match cap {
+        Some(cap) => env
+            .storage()
+            .instance()
+            .set(&DataKey::EscrowCap, &Some(cap)),
+        None => env.storage().instance().remove(&DataKey::EscrowCap),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Emergency pause
 // ---------------------------------------------------------------------------
 
@@ -370,6 +441,25 @@ pub fn remove_pending_upgrade(env: &Env) {
     env.storage().instance().remove(&DataKey::PendingUpgrade);
 }
 
+/// Store a pending protocol fee change, replacing any previous proposal.
+pub fn set_pending_protocol_fee(env: &Env, pending: &PendingProtocolFee) {
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingProtocolFee, pending);
+}
+
+/// Return the pending protocol fee change, if any.
+pub fn get_pending_protocol_fee(env: &Env) -> Option<PendingProtocolFee> {
+    env.storage().instance().get(&DataKey::PendingProtocolFee)
+}
+
+/// Clear a pending protocol fee change.
+pub fn remove_pending_protocol_fee(env: &Env) {
+    env.storage()
+        .instance()
+        .remove(&DataKey::PendingProtocolFee);
+}
+
 /// Bump the TTL of the instance (configuration) storage entry.
 pub fn extend_instance_ttl(env: &Env) {
     let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
@@ -392,6 +482,40 @@ pub fn next_lease_id(env: &Env) -> Result<u64, Error> {
     let next = lease_count(env).checked_add(1).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::LeaseCount, &next);
     Ok(next)
+}
+
+/// Whether changing the escrow token would affect a live or unsettled lease.
+///
+/// A lease is locked unless it is settled and has no pending settlement
+/// record. Revoked leases are settled and therefore permitted to be excluded.
+pub fn escrow_token_locked(env: &Env) -> bool {
+    let count = lease_count(env);
+    let mut id = 1u64;
+    while id <= count {
+        if let Some(lease) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Lease>(&DataKey::Lease(id))
+        {
+            if !lease.settled {
+                return true;
+            }
+            if let Some(settlement) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Settlement>(&DataKey::Settlement(id))
+            {
+                if settlement.state != crate::types::SettlementState::Finalized {
+                    return true;
+                }
+            }
+        }
+        id = match id.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    false
 }
 
 pub fn service_count(env: &Env) -> u64 {
@@ -431,6 +555,23 @@ pub fn save_service(env: &Env, service: &Service) {
     index_service(env, service);
 }
 
+/// Permanently mark a service as retired. There is intentionally no clear path.
+pub fn retire_service(env: &Env, service_id: u64) {
+    let key = DataKey::ServiceRetired(service_id);
+    env.storage().persistent().set(&key, &true);
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+}
+
+pub fn is_service_retired(env: &Env, service_id: u64) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ServiceRetired(service_id))
+        .unwrap_or(false)
+}
+
 /// Bump a service entry's TTL without reading it back to the caller.
 ///
 /// This is the only path that extends a service's lifetime other than saving
@@ -466,6 +607,23 @@ pub fn extend_service_ttl(env: &Env, service_id: u64) {
             .persistent()
             .extend_ttl(&limits_key, LEDGER_BUMP_THRESHOLD, extend_to);
     }
+    // Retired services are inactive, so only inspect the retirement marker for
+    // an inactive service. This keeps the common active-service batch path
+    // within Soroban's 100-entry footprint while still carrying the permanent
+    // marker forward whenever its service is explicitly bumped.
+    let service_is_inactive = env
+        .storage()
+        .persistent()
+        .get::<_, Service>(&DataKey::Service(service_id))
+        .is_some_and(|service| !service.is_active);
+    if service_is_inactive {
+        let retired_key = DataKey::ServiceRetired(service_id);
+        if env.storage().persistent().has(&retired_key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&retired_key, LEDGER_BUMP_THRESHOLD, extend_to);
+        }
+    }
 }
 
 /// Set or clear per-service lease limits. Storing `(0, 0)` removes the entry.
@@ -491,6 +649,80 @@ pub fn get_service_limits(env: &Env, service_id: u64) -> ServiceLimits {
             max_calls: 0,
             max_duration_secs: 0,
         })
+}
+
+/// Set or clear the per-consumer open-lease cap for a service. Passing `None`
+/// removes the entry and restores the uncapped default.
+pub fn set_service_open_lease_limit(env: &Env, service_id: u64, max_open_leases: Option<u32>) {
+    let key = DataKey::ServiceOpenLeaseLimit(service_id);
+    match max_open_leases {
+        Some(limit) => {
+            env.storage().persistent().set(&key, &limit);
+            let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+        }
+        None => env.storage().persistent().remove(&key),
+    }
+}
+
+/// Pure lookup for a service's per-consumer open-lease cap.
+pub fn get_service_open_lease_limit(env: &Env, service_id: u64) -> Option<u32> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ServiceOpenLeaseLimit(service_id))
+}
+
+/// Count the unsettled leases `consumer` currently holds for `service_id`.
+pub fn open_lease_count(env: &Env, service_id: u64, consumer: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ConsumerOpenLeases(service_id, consumer.clone()))
+        .unwrap_or(0)
+}
+
+/// Record one more unsettled lease for `consumer` on `service_id`.
+pub fn increment_open_leases(env: &Env, service_id: u64, consumer: &Address) -> Result<(), Error> {
+    let key = DataKey::ConsumerOpenLeases(service_id, consumer.clone());
+    let next = open_lease_count(env, service_id, consumer)
+        .checked_add(1)
+        .ok_or(Error::Overflow)?;
+    env.storage().persistent().set(&key, &next);
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+    Ok(())
+}
+
+/// Record that one unsettled lease for `consumer` on `service_id` has closed.
+pub fn decrement_open_leases(env: &Env, service_id: u64, consumer: &Address) {
+    let key = DataKey::ConsumerOpenLeases(service_id, consumer.clone());
+    let count = open_lease_count(env, service_id, consumer);
+    if count <= 1 {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &(count - 1));
+        let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+    }
+}
+
+/// Move an unsettled lease's open-lease slot from one consumer to another.
+pub fn move_open_lease(env: &Env, service_id: u64, from: &Address, to: &Address) {
+    decrement_open_leases(env, service_id, from);
+    // A transfer cannot overflow a u32 counter in practice; saturate rather
+    // than fail a transfer that is otherwise valid.
+    let key = DataKey::ConsumerOpenLeases(service_id, to.clone());
+    let next = open_lease_count(env, service_id, to).saturating_add(1);
+    env.storage().persistent().set(&key, &next);
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
 }
 
 // ---------------------------------------------------------------------------
@@ -749,6 +981,63 @@ pub fn save_lease(env: &Env, lease: &Lease) {
         LEDGER_BUMP_THRESHOLD,
         lease_ttl_extend(env, lease),
     );
+    index_consumer_lease(env, lease);
+}
+
+fn index_consumer_lease(env: &Env, lease: &Lease) {
+    let key = DataKey::ConsumerLeases(lease.consumer.clone());
+    let mut ids: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    if !ids.contains(lease.lease_id) {
+        ids.push_back(lease.lease_id);
+        env.storage().persistent().set(&key, &ids);
+    }
+    let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, extend_to);
+}
+
+/// Return ids the consumer currently owns without extending any TTL.
+/// Transfers leave stale entries behind, which are skipped by checking each
+/// lease's current consumer before returning its id.
+pub fn get_consumer_leases(
+    env: &Env,
+    consumer: &Address,
+    after: u32,
+    limit: u32,
+) -> Result<ConsumerLeasePage, Error> {
+    let key = DataKey::ConsumerLeases(consumer.clone());
+    let Some(ids) = env.storage().persistent().get::<_, Vec<u64>>(&key) else {
+        return Ok(ConsumerLeasePage {
+            lease_ids: Vec::new(env),
+            next: 0,
+            done: true,
+        });
+    };
+
+    let total = ids.len();
+    let mut cursor = after.min(total);
+    let mut lease_ids = Vec::new(env);
+    let mut consumed = 0u32;
+    while consumed < limit {
+        let Some(lease_id) = ids.get(cursor) else {
+            break;
+        };
+        cursor += 1;
+        consumed += 1;
+        if get_lease(env, lease_id).is_ok_and(|lease| lease.consumer == *consumer) {
+            lease_ids.push_back(lease_id);
+        }
+    }
+    Ok(ConsumerLeasePage {
+        lease_ids,
+        next: cursor,
+        done: cursor >= total,
+    })
 }
 
 /// Bump a lease entry's TTL to whatever its own policy asks for.
@@ -1042,6 +1331,36 @@ pub fn save_cancel_request(env: &Env, request: &CancelRequest) {
     env.storage()
         .persistent()
         .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+}
+
+// ---------------------------------------------------------------------------
+// Two-step lease transfers
+// ---------------------------------------------------------------------------
+
+/// Store a pending lease transfer, replacing any previous proposal for the
+/// same lease, and keep the entry alive on the standard persistent horizon.
+pub fn set_pending_lease_transfer(env: &Env, pending: &PendingLeaseTransfer) {
+    let key = DataKey::PendingLeaseTransfer(pending.lease_id);
+    env.storage().persistent().set(&key, pending);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, LEDGER_BUMP_THRESHOLD, LEDGER_BUMP_EXTEND);
+}
+
+/// Pure lookup for a lease's pending transfer proposal. An absent entry means
+/// no transfer is pending; reads extend nothing.
+pub fn get_pending_lease_transfer(env: &Env, lease_id: u64) -> Option<PendingLeaseTransfer> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PendingLeaseTransfer(lease_id))
+}
+
+/// Remove a pending lease transfer after acceptance, cancellation, or a
+/// terminal lease action (settlement, revocation, or a direct transfer).
+pub fn remove_pending_lease_transfer(env: &Env, lease_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PendingLeaseTransfer(lease_id));
 }
 
 /// Look up a settlement without refreshing either its own TTL or the fee TTL.
