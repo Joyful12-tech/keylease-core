@@ -105,7 +105,7 @@ mod test_ed25519;
 #[cfg(test)]
 mod test_wasm;
 
-use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec};
 
 pub use crate::errors::Error;
 pub use crate::events::{
@@ -114,8 +114,9 @@ pub use crate::events::{
     LeaseCancellationRequested, LeaseCancellationWithdrawn, LeaseCancelled,
     LeaseChallengeCancelled, LeaseChallengeResolved, LeaseChallenged, LeaseCreated, LeaseDelegated,
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferred, ProtocolFeeSet,
-    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet,
-    ServiceRateUpdated, ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
+    RegistryInitialized, SchemaMigrated, ServiceAttestorSet, ServiceAttestorsSet,
+    ServiceEndpointUpdated, ServiceLimitsSet, ServiceRateChanged, ServiceRateUpdated,
+    ServiceRegistered, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
     UsageDelegateChanged, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
