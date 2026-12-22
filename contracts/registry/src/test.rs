@@ -33,6 +33,7 @@ use crate::types::{
     AttestorSet, AttestorSignature, Service, ServiceStats, ThresholdUsageAttestation,
     UsageAttestation,
 };
+use crate::MAX_ATTESTATION_VALIDITY_SECS;
 use crate::{
     usage_attestation_message, Error, KeyLeaseRegistry, KeyLeaseRegistryClient, Lease, LeaseStatus,
     PendingAdminTransfer, PendingLeaseTransfer, SettlementState, ADMIN_TRANSFER_WINDOW_SECS,
@@ -7780,7 +7781,7 @@ fn test_fresh_counters_start_at_zero_and_move_only_on_success() {
 /// Every published error code with the variant it names, in order. This is the
 /// table in `docs/contract-reference.md`; the two must change together, and only
 /// by appending.
-const ERROR_ABI: [(u32, Error); 69] = [
+const ERROR_ABI: [(u32, Error); 72] = [
     (1, Error::AlreadyInitialized),
     (2, Error::NotInitialized),
     (3, Error::Unauthorized),
@@ -7850,6 +7851,9 @@ const ERROR_ABI: [(u32, Error); 69] = [
     (67, Error::EscrowTokenLocked),
     (68, Error::NoPendingProtocolFee),
     (69, Error::ProtocolFeeDelayNotElapsed),
+    (70, Error::InvalidOpenLeaseLimit),
+    (71, Error::OpenLeaseLimitExceeded),
+    (72, Error::AttestationValidityTooLong),
 ];
 
 #[test]

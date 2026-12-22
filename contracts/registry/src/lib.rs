@@ -116,9 +116,9 @@ pub use crate::events::{
     LeaseRevoked, LeaseSettled, LeaseSettlementProposed, LeaseTransferAccepted,
     LeaseTransferCanceled, LeaseTransferProposed, LeaseTransferred, ProtocolFeeCanceled,
     ProtocolFeeExecuted, ProtocolFeeProposed, ProtocolFeeSet, RegistryInitialized, SchemaMigrated,
-    ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet, ServiceRateUpdated,
-    ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled, UpgradeProposed,
-    UsageDelegateChanged, EVENT_SCHEMA_VERSION,
+    ServiceAttestorSet, ServiceAttestorsSet, ServiceLimitsSet, ServiceOpenLeaseLimitSet,
+    ServiceRateUpdated, ServiceRegistered, ServiceRetired, ServiceStatusChanged, UpgradeCancelled,
+    UpgradeProposed, UsageDelegateChanged, EVENT_SCHEMA_VERSION,
 };
 pub use crate::storage::SCHEMA_VERSION;
 pub use crate::types::{
@@ -2830,6 +2830,7 @@ impl KeyLeaseRegistry {
         (storage::escrow_cap(&env), storage::total_locked(&env))
     }
 
+    /// Return whether the registry is currently paused.
     pub fn is_paused(env: Env) -> bool {
         storage::is_paused(&env)
     }

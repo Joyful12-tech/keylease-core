@@ -219,6 +219,10 @@ pub enum DataKey {
     EscrowCap,
     /// Pending, time-locked protocol fee change (instance storage).
     PendingProtocolFee,
+    /// Optional per-service cap on unsettled leases per consumer.
+    ServiceOpenLeaseLimit(u64),
+    /// Unsettled lease count for a consumer and service.
+    ConsumerOpenLeases(u64, Address),
 }
 
 // ---------------------------------------------------------------------------

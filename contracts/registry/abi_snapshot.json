@@ -1914,7 +1914,7 @@
   },
   {
     "function_v0": {
-      "doc": "",
+      "doc": "Return whether the registry is currently paused.",
       "name": "is_paused",
       "inputs": [],
       "outputs": [
@@ -4520,6 +4520,21 @@
           "doc": "A pending protocol fee change cannot execute before its delay elapses.",
           "name": "ProtocolFeeDelayNotElapsed",
           "value": 69
+        },
+        {
+          "doc": "The open-lease limit must be positive when set.",
+          "name": "InvalidOpenLeaseLimit",
+          "value": 70
+        },
+        {
+          "doc": "The consumer already holds the configured open-lease limit.",
+          "name": "OpenLeaseLimitExceeded",
+          "value": 71
+        },
+        {
+          "doc": "An attestation's validity window exceeds the maximum allowed duration.",
+          "name": "AttestationValidityTooLong",
+          "value": 72
         }
       ]
     }

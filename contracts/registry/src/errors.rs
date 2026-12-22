@@ -174,4 +174,10 @@ pub enum Error {
     NoPendingProtocolFee = 68,
     /// A pending protocol fee change cannot execute before its delay elapses.
     ProtocolFeeDelayNotElapsed = 69,
+    /// The open-lease limit must be positive when set.
+    InvalidOpenLeaseLimit = 70,
+    /// The consumer already holds the configured open-lease limit.
+    OpenLeaseLimitExceeded = 71,
+    /// An attestation's validity window exceeds the maximum allowed duration.
+    AttestationValidityTooLong = 72,
 }
