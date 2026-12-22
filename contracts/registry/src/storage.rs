@@ -80,8 +80,8 @@ pub const LEGACY_SCHEMA_VERSION: u32 = 0;
 use crate::errors::Error;
 use crate::types::{
     AttestorSet, CancelRequest, ConsumerLeasePage, Lease, LeasePage, PendingAdminTransfer,
-    PendingLeaseTransfer, PendingUpgrade, ProviderServicePage, Service, ServiceLimits, ServicePage,
-    ServiceStats, Settlement, SettlementFee,
+    PendingLeaseTransfer, PendingProtocolFee, PendingUpgrade, ProviderServicePage, Service,
+    ServiceLimits, ServicePage, ServiceStats, Settlement, SettlementFee,
 };
 use crate::SETTLE_GRACE_PERIOD_SECS;
 
@@ -217,6 +217,8 @@ pub enum DataKey {
     /// Admin-configured cap on [`DataKey::TotalLocked`] (instance storage).
     /// Appended; an absent key means no cap.
     EscrowCap,
+    /// Pending, time-locked protocol fee change (instance storage).
+    PendingProtocolFee,
 }
 
 // ---------------------------------------------------------------------------
@@ -435,6 +437,25 @@ pub fn remove_pending_upgrade(env: &Env) {
     env.storage().instance().remove(&DataKey::PendingUpgrade);
 }
 
+/// Store a pending protocol fee change, replacing any previous proposal.
+pub fn set_pending_protocol_fee(env: &Env, pending: &PendingProtocolFee) {
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingProtocolFee, pending);
+}
+
+/// Return the pending protocol fee change, if any.
+pub fn get_pending_protocol_fee(env: &Env) -> Option<PendingProtocolFee> {
+    env.storage().instance().get(&DataKey::PendingProtocolFee)
+}
+
+/// Clear a pending protocol fee change.
+pub fn remove_pending_protocol_fee(env: &Env) {
+    env.storage()
+        .instance()
+        .remove(&DataKey::PendingProtocolFee);
+}
+
 /// Bump the TTL of the instance (configuration) storage entry.
 pub fn extend_instance_ttl(env: &Env) {
     let extend_to = LEDGER_BUMP_EXTEND.min(ttl_ceiling(env));
@@ -457,6 +478,40 @@ pub fn next_lease_id(env: &Env) -> Result<u64, Error> {
     let next = lease_count(env).checked_add(1).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::LeaseCount, &next);
     Ok(next)
+}
+
+/// Whether changing the escrow token would affect a live or unsettled lease.
+///
+/// A lease is locked unless it is settled and has no pending settlement
+/// record. Revoked leases are settled and therefore permitted to be excluded.
+pub fn escrow_token_locked(env: &Env) -> bool {
+    let count = lease_count(env);
+    let mut id = 1u64;
+    while id <= count {
+        if let Some(lease) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Lease>(&DataKey::Lease(id))
+        {
+            if !lease.settled {
+                return true;
+            }
+            if let Some(settlement) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Settlement>(&DataKey::Settlement(id))
+            {
+                if settlement.state != crate::types::SettlementState::Finalized {
+                    return true;
+                }
+            }
+        }
+        id = match id.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    false
 }
 
 pub fn service_count(env: &Env) -> u64 {

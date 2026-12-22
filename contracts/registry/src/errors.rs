@@ -167,4 +167,11 @@ pub enum Error {
     /// `set_escrow_cap` was given a non-positive cap, or one below the value
     /// already locked in escrow.
     InvalidEscrowCap = 66,
+    /// The escrow token cannot be changed while any lease is unsettled or a
+    /// settlement remains pending.
+    EscrowTokenLocked = 67,
+    /// No protocol fee change is pending.
+    NoPendingProtocolFee = 68,
+    /// A pending protocol fee change cannot execute before its delay elapses.
+    ProtocolFeeDelayNotElapsed = 69,
 }
