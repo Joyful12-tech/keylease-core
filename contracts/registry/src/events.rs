@@ -60,6 +60,7 @@ pub const EVENT_SCHEMA_VERSION: u32 = 2;
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceEndpointUpdated {
+    /// Identifier of the service whose endpoint commitment changed.
     #[topic]
     pub service_id: u64,
     /// Payload schema version; see the module docs.
@@ -74,6 +75,7 @@ pub struct ServiceEndpointUpdated {
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceRateChanged {
+    /// Identifier of the service whose rate changed.
     #[topic]
     pub service_id: u64,
     /// Payload schema version; see the module docs.
