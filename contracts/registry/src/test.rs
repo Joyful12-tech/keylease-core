@@ -13494,10 +13494,10 @@ fn bump_leases_validates_bounds_duplicates_and_atomicity() {
     env.mock_all_auths();
     let (ctx, service_id) = setup_with_service(&env);
     let l1 = ctx
-        .client
+        .registry
         .create_lease(&ctx.consumer, &service_id, &10u32, &600u64);
     let l2 = ctx
-        .client
+        .registry
         .create_lease(&ctx.consumer, &service_id, &10u32, &600u64);
 
     assert_eq!(
